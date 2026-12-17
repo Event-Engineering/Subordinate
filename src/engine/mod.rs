@@ -3,6 +3,7 @@
 pub mod mel;
 pub mod moonshine;
 pub mod nemotron;
+pub mod parakeet;
 
 use crate::config::{resolve, EngineConfig, EngineKind};
 use anyhow::{anyhow, Context, Result};

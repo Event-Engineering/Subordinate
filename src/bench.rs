@@ -20,6 +20,7 @@ pub struct BenchArgs {
     pub seconds: f32,
     pub device: Option<String>,
     pub channel: Option<u16>,
+    pub second_pass: Option<bool>,
 }
 
 fn load_wav(path: &str) -> Result<Vec<f32>> {
@@ -40,12 +41,17 @@ pub fn run(args: BenchArgs, mut cfg: Config) -> Result<()> {
     if let Some(k) = args.engine {
         cfg.engine.kind = k;
     }
+    if let Some(sp) = args.second_pass {
+        cfg.engine.second_pass = sp;
+    }
     println!("engine: {}  threads: {}", cfg.engine.kind.label(), engine::ort_threads(cfg.engine.threads));
     let t_load = Instant::now();
     let eng = engine::create(cfg.engine.kind, &cfg.engine)?;
     let vad = SileroVad::load(&resolve(&cfg.engine.vad_model))?;
+    let refiner = crate::pipeline::load_refiner(&cfg.engine);
+    println!("second pass: {}", if refiner.is_some() { "Parakeet TDT 0.6B v2" } else { "off" });
     println!("model load: {:.2} s", t_load.elapsed().as_secs_f32());
-    let mut pipe = Pipeline::new(eng, vad, VadParams::from(&cfg.engine));
+    let mut pipe = Pipeline::new(eng, refiner, vad, VadParams::from(&cfg.engine));
     let stats = Mutex::new(Stats::default());
 
     // CPU / RSS sampler
@@ -162,7 +168,7 @@ pub fn run(args: BenchArgs, mut cfg: Config) -> Result<()> {
 
     println!();
     println!("==================== BENCH RESULT ====================");
-    println!("engine                 {}", cfg.engine.kind.label());
+    println!("engine                 {}{}", cfg.engine.kind.label(), if pipe.has_refiner() { " + Parakeet second pass" } else { "" });
     println!("audio                  {:.1} s   wall {:.1} s   mode {}", audio_s, wall, if args.fast { "fast" } else { "real-time" });
     println!("RTF (VAD+engine)       {:.3}", loop_time / audio_s.max(1e-6));
     println!("RTF (engine, speech)   {:.3}", st.rtf);
@@ -173,8 +179,24 @@ pub fn run(args: BenchArgs, mut cfg: Config) -> Result<()> {
     println!("utterances             {}   partial updates {}", finals.len(), partials);
     println!("------------------------------------------------------");
     println!("TRANSCRIPT:");
+    // late punctuation at the head of a final belongs to the previous line
+    let mut lines: Vec<String> = Vec::new();
     for (_, t, _) in &finals {
-        println!("{t}");
+        let (first, rest) = t.split_once(' ').unwrap_or((t.as_str(), ""));
+        let t = if crate::captions::is_punct_only(first) {
+            if let Some(prev) = lines.last_mut() {
+                crate::captions::glue_punct(prev, first);
+            }
+            rest
+        } else {
+            t.as_str()
+        };
+        if !t.is_empty() {
+            lines.push(t.to_string());
+        }
+    }
+    for l in &lines {
+        println!("{l}");
     }
     Ok(())
 }

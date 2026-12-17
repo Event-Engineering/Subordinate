@@ -6,8 +6,12 @@ mod bench;
 mod captions;
 mod config;
 mod engine;
+mod models;
+mod update;
 mod pipeline;
+mod osc;
 mod platform;
+mod theme;
 mod resample;
 mod vad;
 
@@ -15,15 +19,16 @@ use config::{Config, EngineKind};
 
 const USAGE: &str = "\
 subordinate                         start the caption app
-subordinate --bench <file.wav|live> [--engine nemotron|moonshine] [--fast]
+subordinate --bench <file.wav|live> [--engine nemotron|moonshine] [--fast] [--no-second-pass]
                                     [--seconds N] [--device NAME] [--channel N]
 subordinate --play <file.wav>       app with a looping WAV instead of live input (rehearsal)
 subordinate --list-devices          list audio inputs
-subordinate --list-displays         list monitors (index order used by config)";
+subordinate --list-displays         list monitors (index order used by config)
+subordinate --update [feed-url]     check for an update; if there is one, download, check and install it";
 
 fn init_logging(to_stderr: bool) -> tracing_appender::non_blocking::WorkerGuard {
     use tracing_subscriber::{fmt, prelude::*, EnvFilter};
-    let dir = config::exe_dir().join("logs");
+    let dir = config::data_dir().join("logs");
     let _ = std::fs::create_dir_all(&dir);
     let appender = tracing_appender::rolling::Builder::new()
         .rotation(tracing_appender::rolling::Rotation::DAILY)
@@ -60,7 +65,7 @@ fn main() {
     }
     platform::suppress_error_dialogs();
     let _guard = init_logging(cli);
-    tracing::info!("subordinate {} starting, exe dir {}", env!("CARGO_PKG_VERSION"), config::exe_dir().display());
+    tracing::info!("subordinate {} starting, exe dir {}, data dir {}{}", env!("CARGO_PKG_VERSION"), config::exe_dir().display(), config::data_dir().display(), if config::is_portable() { " (portable)" } else { "" });
 
     if args.iter().any(|a| a == "--help" || a == "-h") {
         println!("{USAGE}");
@@ -71,6 +76,19 @@ fn main() {
             println!("{d}");
         }
         return;
+    }
+    if args.iter().any(|a| a == "--update") {
+        let url = arg_value(&args, "--update").filter(|u| !u.starts_with("--")).unwrap_or_else(|| Config::load().updates.url);
+        std::process::exit(match update::update_now(&url) {
+            Ok(msg) => {
+                println!("{msg}");
+                0
+            }
+            Err(e) => {
+                eprintln!("update failed: {e:#}");
+                1
+            }
+        });
     }
     if args.iter().any(|a| a == "--list-displays") {
         for m in platform::monitors() {
@@ -87,6 +105,7 @@ fn main() {
             seconds: arg_value(&args, "--seconds").and_then(|s| s.parse().ok()).unwrap_or(60.0),
             device: arg_value(&args, "--device"),
             channel: arg_value(&args, "--channel").and_then(|s| s.parse().ok()),
+            second_pass: if args.iter().any(|a| a == "--no-second-pass") { Some(false) } else if args.iter().any(|a| a == "--second-pass") { Some(true) } else { None },
         };
         bench::run(b, cfg)
     } else {

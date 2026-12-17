@@ -336,7 +336,11 @@ impl SpeechEngine for Nemotron {
         }
         self.drain_chunks()?;
         let t = self.text();
-        self.reset_state()?;
+        // Keep encoder/decoder state: the model emits a sentence's closing punctuation only once
+        // the next one starts, and it arrives at the head of the next utterance.
+        self.tokens.clear();
+        self.mel.reset();
+        self.pending.clear();
         Ok(t)
     }
 

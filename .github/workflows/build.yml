@@ -1,0 +1,345 @@
+name: Build
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      bench:
+        description: "Run the end-to-end bench with real models"
+        type: boolean
+        default: true
+
+permissions:
+  contents: write # release upload on tags
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      # prebuilt ONNX Runtime static lib (~350 MB) fetched by ort-sys
+      - name: Cache ONNX Runtime download
+        uses: actions/cache@v4
+        with:
+          path: ~\AppData\Local\ort.pyke.io
+          key: ort-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}
+          restore-keys: ort-${{ runner.os }}-
+
+      - name: Test
+        run: cargo test --release --locked
+
+      - name: Build
+        run: cargo build --release --locked
+
+      - name: Smoke test exe
+        shell: pwsh
+        run: |
+          # piping makes PowerShell wait for the GUI-subsystem exe and capture stdout
+          $out = .\target\release\subordinate.exe --help | Out-String
+          if ($LASTEXITCODE -ne 0) { throw "exe exited with $LASTEXITCODE" }
+          if ($out -notmatch "--bench") { throw "unexpected --help output: $out" }
+          .\target\release\subordinate.exe --list-displays | Out-Host
+          .\target\release\subordinate.exe --list-devices | Out-Host
+          # DirectML.dll must be delay-loaded, never a hard import
+          $dumpbin = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -find "VC\Tools\MSVC\**\bin\Hostx64\x64\dumpbin.exe" | Select-Object -First 1
+          if ($dumpbin) {
+            $deps = & $dumpbin /dependents target\release\subordinate.exe | Out-String
+            Write-Host $deps
+            $hard = ($deps -split "Image has the following delay load dependencies")[0]
+            if ($hard -match "(?i)DirectML\.dll") { throw "DirectML.dll is a hard import; exe would need it beside it" }
+          }
+
+      - name: Assemble dist
+        shell: pwsh
+        run: |
+          $dist = "dist\Subordinate"
+          New-Item -ItemType Directory -Force -Path $dist | Out-Null
+          Copy-Item target\release\subordinate.exe, scripts\download-models.ps1, README.md $dist
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Subordinate-windows-x64
+          path: dist/Subordinate
+          if-no-files-found: error
+
+      - name: Build installer
+        shell: pwsh
+        run: |
+          $iscc = @("${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe", "$env:ProgramFiles\Inno Setup 6\ISCC.exe") | Where-Object { Test-Path $_ } | Select-Object -First 1
+          if (-not $iscc) {
+            choco install innosetup -y --no-progress | Out-Null
+            $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
+          }
+          $version = (Select-String -Path Cargo.toml -Pattern '^version\s*=\s*"(.+)"' | Select-Object -First 1).Matches.Groups[1].Value
+          Invoke-WebRequest -Uri "https://aka.ms/vs/17/release/vc_redist.x64.exe" -OutFile vc_redist.x64.exe -UseBasicParsing
+          & $iscc /Q "/DAppVersion=$version" "/DExe=$PWD\target\release\subordinate.exe" "/DVcRedist=$PWD\vc_redist.x64.exe" scripts\subordinate.iss
+          if ($LASTEXITCODE -ne 0) { throw "installer build failed" }
+          Get-ChildItem dist\*Setup*.exe | Format-Table Name, Length
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Subordinate-windows-x64-setup
+          path: dist/*Setup*.exe
+          if-no-files-found: error
+
+  bench:
+    needs: build
+    if: github.event_name != 'pull_request' && (github.event_name != 'workflow_dispatch' || inputs.bench)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: Subordinate-windows-x64
+          path: Subordinate
+
+      - name: Cache models
+        id: models
+        uses: actions/cache@v4
+        with:
+          path: Subordinate\models
+          key: models-${{ hashFiles('Subordinate/download-models.ps1') }}
+
+      - name: Download and verify models
+        shell: pwsh
+        run: .\Subordinate\download-models.ps1
+
+      - name: Synthesize test speech (48 kHz stereo)
+        shell: pwsh
+        run: |
+          Add-Type -AssemblyName System.Speech
+          $s = New-Object System.Speech.Synthesis.SpeechSynthesizer
+          $fmt = New-Object System.Speech.AudioFormat.SpeechAudioFormatInfo(48000, [System.Speech.AudioFormat.AudioBitsPerSample]::Sixteen, [System.Speech.AudioFormat.AudioChannel]::Stereo)
+          $s.SetOutputToWaveFile("$PWD\speech.wav", $fmt)
+          $s.Speak("Good afternoon everyone, and welcome to this year's graduation ceremony. It is my great privilege to stand before you today.")
+          Start-Sleep -Milliseconds 100
+          $s.Speak("Today, you leave with knowledge, friendships, and the confidence to change the world. Please join me in congratulating the class.")
+          $s.Dispose()
+          Get-Item speech.wav | Format-Table Name, Length
+
+      - name: Bench Nemotron
+        shell: pwsh
+        run: |
+          $out = .\Subordinate\subordinate.exe --bench speech.wav --fast --engine nemotron | Tee-Object bench-nemotron.txt | Out-String
+          if ($LASTEXITCODE -ne 0) { throw "bench exited with $LASTEXITCODE" }
+          if ($out -notmatch "(?i)graduation") { throw "transcript missing expected words" }
+
+      - name: Bench Moonshine
+        shell: pwsh
+        run: |
+          $out = .\Subordinate\subordinate.exe --bench speech.wav --fast --engine moonshine | Tee-Object bench-moonshine.txt | Out-String
+          if ($LASTEXITCODE -ne 0) { throw "bench exited with $LASTEXITCODE" }
+          if ($out -notmatch "(?i)graduation") { throw "transcript missing expected words" }
+
+      - name: Bench summary
+        if: always()
+        shell: pwsh
+        run: |
+          foreach ($f in "bench-nemotron.txt", "bench-moonshine.txt") {
+            if (Test-Path $f) {
+              "### $f`n``````" | Out-File -Append $env:GITHUB_STEP_SUMMARY
+              Get-Content $f | Select-String -Pattern "BENCH RESULT" -Context 0,12 | ForEach-Object { $_.Line; $_.Context.PostContext } | Out-File -Append $env:GITHUB_STEP_SUMMARY
+              "``````" | Out-File -Append $env:GITHUB_STEP_SUMMARY
+            }
+          }
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: bench-results
+          path: |
+            bench-*.txt
+            Subordinate/logs/
+          if-no-files-found: ignore
+
+  macos:
+    runs-on: macos-latest # Apple Silicon
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Cache ONNX Runtime download
+        uses: actions/cache@v4
+        with:
+          path: ~/Library/Caches/ort.pyke.io
+          key: ort-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}
+          restore-keys: ort-${{ runner.os }}-
+
+      - name: Test
+        run: cargo test --release --locked
+
+      - name: Build app bundle
+        run: ./scripts/build-macos.sh
+
+      - name: Smoke test
+        run: |
+          bin=dist/Subordinate/Subordinate.app/Contents/MacOS/subordinate
+          $bin --help | grep -q -- --bench
+          $bin --list-displays
+          $bin --list-devices || true
+          codesign --verify --verbose dist/Subordinate/Subordinate.app
+          otool -L $bin
+
+      - name: Check disk image
+        run: hdiutil verify dist/Subordinate-*.dmg
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Subordinate-macos-arm64
+          path: dist/Subordinate-*.dmg
+          if-no-files-found: error
+
+      - name: Cache models
+        if: github.event_name != 'pull_request' && (github.event_name != 'workflow_dispatch' || inputs.bench)
+        uses: actions/cache@v4
+        with:
+          path: dist/Subordinate/models
+          key: models-mac-${{ hashFiles('scripts/download-models.sh') }}
+
+      - name: Bench both engines
+        if: github.event_name != 'pull_request' && (github.event_name != 'workflow_dispatch' || inputs.bench)
+        run: |
+          dist/Subordinate/download-models.sh
+          say -o speech.wav --file-format=WAVE --data-format=LEI16@48000 \
+            "Good afternoon everyone, and welcome to this year's graduation ceremony. It is my great privilege to stand before you today. [[slnc 1200]] Today, you leave with knowledge, friendships, and the confidence to change the world. Please join me in congratulating the class."
+          bin=dist/Subordinate/Subordinate.app/Contents/MacOS/subordinate
+          for e in nemotron moonshine; do
+            $bin --bench speech.wav --fast --engine $e | tee bench-$e.txt
+            grep -qi graduation bench-$e.txt || { echo "::error::$e transcript missing expected words"; exit 1; }
+            { echo "### macOS $e"; echo '```'; sed -n '/BENCH RESULT/,$p' bench-$e.txt | head -14; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+          done
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: bench-results-macos
+          path: |
+            bench-*.txt
+            dist/Subordinate/logs/
+          if-no-files-found: ignore
+
+  companion:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: companion-module/package-lock.json
+
+      - name: Build, test and package the Companion module
+        run: ./scripts/build-companion.sh
+
+      - name: Embedded copy is current
+        # the app embeds assets/companion/subordinate-companion.tgz; compare the module code inside
+        run: |
+          mkdir -p fresh committed
+          tar xzf assets/companion/subordinate-companion.tgz -C fresh
+          git show HEAD:assets/companion/subordinate-companion.tgz | tar xz -C committed
+          if ! diff -r fresh committed; then
+            echo "::error::assets/companion/subordinate-companion.tgz is out of date: run scripts/build-companion.sh and commit it"
+            exit 1
+          fi
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Subordinate-companion-module
+          path: companion-module/event-engineering-subordinate-*.tgz
+          if-no-files-found: error
+
+  release:
+    needs: [build, bench, macos, companion]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: src
+      - uses: actions/download-artifact@v4
+        with:
+          name: Subordinate-windows-x64
+          path: Subordinate
+      - uses: actions/download-artifact@v4
+        with:
+          name: Subordinate-windows-x64-setup
+          path: win
+      - uses: actions/download-artifact@v4
+        with:
+          name: Subordinate-macos-arm64
+          path: mac
+      - uses: actions/download-artifact@v4
+        with:
+          name: Subordinate-companion-module
+          path: companion
+      - name: Collect files
+        run: |
+          # portable Windows build: the exe alone, plus a "portable" marker so it keeps its data beside it
+          touch Subordinate/portable
+          zip -r Subordinate-${{ github.ref_name }}-windows-x64-portable.zip Subordinate
+          cp win/*Setup*.exe Subordinate-${{ github.ref_name }}-windows-x64-setup.exe
+          cp mac/*.dmg Subordinate-${{ github.ref_name }}-macos-arm64.dmg
+          cp companion/*.tgz Subordinate-${{ github.ref_name }}-companion-module.tgz
+          # bare exe: what a portable Windows copy updates itself from
+          cp Subordinate/subordinate.exe Subordinate-${{ github.ref_name }}-windows-x64.exe
+      - name: Tag matches the app version
+        # otherwise the app would see its own release as newer and offer it forever
+        run: |
+          v=$(sed -n 's/^version *= *"\(.*\)"/\1/p' src/Cargo.toml | head -1)
+          if [ "v$v" != "${{ github.ref_name }}" ]; then
+            echo "::error::tag ${{ github.ref_name }} doesn't match Cargo.toml version $v"
+            exit 1
+          fi
+      - name: Write update feed
+        # latest.json: what the app's update check reads (releases/latest/download/latest.json)
+        env:
+          TAG: ${{ github.ref_name }}
+          REPO: ${{ github.repository }}
+        run: |
+          git -C src fetch --depth=1 origin "+refs/tags/$TAG:refs/tags/$TAG"
+          git -C src tag -l --format='%(contents)' "$TAG" > notes.txt
+          python3 - <<'PY'
+          import hashlib, json, os, datetime
+          tag, repo = os.environ["TAG"], os.environ["REPO"]
+          def asset(name):
+              data = open(name, "rb").read()
+              return {"url": f"https://github.com/{repo}/releases/download/{tag}/{name}",
+                      "sha256": hashlib.sha256(data).hexdigest(), "size": len(data)}
+          notes = open("notes.txt").read().strip()
+          feed = {"version": tag.lstrip("v"), "date": datetime.date.today().isoformat(), "notes": notes,
+                  "assets": {"macos-arm64": asset(f"Subordinate-{tag}-macos-arm64.dmg"),
+                             "windows-x64-setup": asset(f"Subordinate-{tag}-windows-x64-setup.exe"),
+                             "windows-x64-exe": asset(f"Subordinate-{tag}-windows-x64.exe")}}
+          json.dump(feed, open("latest.json", "w"), indent=2)
+          print(json.dumps(feed, indent=2))
+          PY
+      - uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            Subordinate-${{ github.ref_name }}-windows-x64-setup.exe
+            Subordinate-${{ github.ref_name }}-windows-x64-portable.zip
+            Subordinate-${{ github.ref_name }}-macos-arm64.dmg
+            Subordinate-${{ github.ref_name }}-companion-module.tgz
+            Subordinate-${{ github.ref_name }}-windows-x64.exe
+            latest.json
+          body: |
+            **Windows:** run the setup .exe (no admin needed). Or use the portable zip, which keeps settings and models in its own folder.
+            **macOS (Apple Silicon):** open the .dmg and drag Subordinate to Applications. The first time, right-click the app and choose Open.
+            On first launch, Subordinate offers to download its speech models (about 1.7 GB, once). After that it runs offline.
+            Already running Subordinate? It offers this update under Settings → App → Updates.
+            **Bitfocus Companion:** import the companion-module .tgz under Modules (it is also inside the app: Settings → App → Save Companion Module).

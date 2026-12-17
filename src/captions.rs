@@ -5,7 +5,6 @@ use crate::pipeline::CaptionEvent;
 use egui::{Color32, FontFamily, FontId, Painter, Pos2, Rect, Vec2};
 use std::time::Instant;
 
-pub const GREEN: Color32 = Color32::from_rgb(0, 255, 0);
 pub const CAPTION_FAMILY: &str = "caption";
 const KEEP_LINES: usize = 12;
 
@@ -27,6 +26,20 @@ pub struct CaptionModel {
     width_px: f32,
     /// After a clear mid-utterance: (utt, words already shown) to suppress.
     skip: Option<(u64, usize)>,
+    /// Words this utterance added to `lines` (punctuation glued to earlier words not counted).
+    shown_in_utt: usize,
+}
+
+/// Append late punctuation unless the text already ends in some (e.g. from a second pass).
+pub fn glue_punct(prev: &mut String, p: &str) {
+    if !prev.ends_with(|c: char| is_punct_only(&c.to_string())) {
+        prev.push_str(p);
+    }
+}
+
+/// A "word" that is only punctuation, which the engine can emit late (start of next utterance).
+pub fn is_punct_only(w: &str) -> bool {
+    !w.is_empty() && w.chars().all(|c| matches!(c, '.' | ',' | '?' | '!' | ';' | ':' | '…'))
 }
 
 pub struct DisplayLine {
@@ -85,12 +98,22 @@ impl CaptionModel {
                 self.switch_utt(*utt, measure);
                 let words = self.words_for(*utt, text);
                 self.skip = None;
-                for w in words.into_iter().skip(self.locked_in_utt) {
-                    self.push_locked(w, measure);
+                let locked = &self.prev_hyp[..self.locked_in_utt.min(self.prev_hyp.len())];
+                if words.len() >= locked.len() && words[..locked.len()] == *locked {
+                    for w in words.into_iter().skip(self.locked_in_utt) {
+                        self.push_locked(w, measure);
+                    }
+                } else {
+                    // final text disagrees with what was locked (re-decoding engines): replace this utterance once
+                    self.pop_utt_words();
+                    for w in words {
+                        self.push_locked(w, measure);
+                    }
                 }
                 self.tentative.clear();
                 self.prev_hyp.clear();
                 self.locked_in_utt = 0;
+                self.shown_in_utt = 0;
                 self.utt = None;
                 self.last_change = Some(Instant::now());
             }
@@ -108,11 +131,35 @@ impl CaptionModel {
             }
             self.utt = Some(utt);
             self.locked_in_utt = 0;
+            self.shown_in_utt = 0;
             self.prev_hyp.clear();
         }
     }
 
+    fn pop_utt_words(&mut self) {
+        for _ in 0..self.shown_in_utt {
+            while self.lines.len() > 1 && self.lines.last().is_some_and(|l| l.is_empty()) {
+                self.lines.pop();
+            }
+            if let Some(l) = self.lines.last_mut() {
+                l.pop();
+            }
+        }
+        while self.lines.len() > 1 && self.lines.last().is_some_and(|l| l.is_empty()) {
+            self.lines.pop();
+        }
+        self.shown_in_utt = 0;
+    }
+
     fn push_locked(&mut self, w: String, measure: Measure) {
+        if is_punct_only(&w) {
+            // late punctuation belongs to the previous word; drop it if the screen was cleared
+            if let Some(last) = self.lines.iter_mut().rev().find_map(|l| l.last_mut()) {
+                glue_punct(last, &w);
+            }
+            return;
+        }
+        self.shown_in_utt += 1;
         if self.lines.is_empty() {
             self.lines.push(Vec::new());
         }
@@ -139,9 +186,11 @@ impl CaptionModel {
         }
         self.width_px = width_px;
         let words: Vec<String> = self.lines.drain(..).flatten().collect();
+        let shown = self.shown_in_utt;
         for w in words {
             self.push_locked(w, measure);
         }
+        self.shown_in_utt = shown;
     }
 
     /// Re-wrap after a font/size/margin change.
@@ -163,6 +212,10 @@ impl CaptionModel {
         }
         for w in &self.tentative {
             let last = out.last_mut().unwrap();
+            if is_punct_only(w) {
+                glue_punct(&mut last.text, w);
+                continue;
+            }
             if last.text.is_empty() {
                 last.text = w.clone();
                 continue;
@@ -222,6 +275,22 @@ pub struct Style {
     pub max_lines: usize,
     pub vertical_pos: f32,
     pub safe: [f32; 4], // left, right, top, bottom
+    /// Output background (key) colour.
+    pub key: Color32,
+    /// Caption visibility for fades: 0 = only the key colour, 1 = fully on.
+    pub alpha: f32,
+    /// Opaque box colour already mixed with the key colour, or None.
+    pub box_fill: Option<Color32>,
+    pub box_block: bool,
+    pub box_pad: Vec2,
+    pub box_radius: f32,
+}
+
+/// `color` at `opacity` over the key colour, as an opaque colour (sRGB mix, as a keyer sees it).
+pub fn over_key(color: [u8; 3], opacity: f32, key: [u8; 3]) -> Color32 {
+    let a = opacity.clamp(0.0, 1.0);
+    let mix = |c: u8, g: u8| (c as f32 * a + g as f32 * (1.0 - a)).round() as u8;
+    Color32::from_rgb(mix(color[0], key[0]), mix(color[1], key[1]), mix(color[2], key[2]))
 }
 
 impl Style {
@@ -233,11 +302,18 @@ impl Style {
             max_lines: c.max_lines,
             vertical_pos: c.vertical_pos,
             safe: [c.safe_left, c.safe_right, c.safe_top, c.safe_bottom],
+            key: Color32::from_rgb(c.key_color[0], c.key_color[1], c.key_color[2]),
+            alpha: 1.0,
+            box_fill: (c.box_enabled && c.box_opacity > 0.0).then(|| over_key(c.box_color, c.box_opacity, c.key_color)),
+            box_block: c.box_style == crate::config::BoxStyle::Block,
+            box_pad: Vec2::new(c.box_pad_x_px, c.box_pad_y_px),
+            box_radius: c.box_radius_px,
         }
     }
     /// Usable text width in output pixels for an output of `w` pixels.
     pub fn text_width_px(&self, w: f32) -> f32 {
-        (w * (1.0 - self.safe[0] - self.safe[1]) - 2.0 * self.outline_px).max(50.0)
+        let pad = if self.box_fill.is_some() { 2.0 * self.box_pad.x } else { 0.0 };
+        (w * (1.0 - self.safe[0] - self.safe[1]) - 2.0 * self.outline_px - pad).max(50.0)
     }
 }
 
@@ -245,13 +321,159 @@ pub fn font_id(px_per_unit: f32, style: &Style) -> FontId {
     FontId::new(style.font_px / px_per_unit, FontFamily::Name(CAPTION_FAMILY.into()))
 }
 
+const TEST_TEXT: &str = "Good afternoon, everyone, and welcome to this year's graduation ceremony. \
+It is my great privilege to stand before you today. Please join me in congratulating the class of 2026!";
+
+/// Caption lines for the test pattern, wrapped with the live layout rules.
+pub fn test_lines(measure: Measure, width_px: f32, max_lines: usize) -> Vec<DisplayLine> {
+    let mut m = CaptionModel::default();
+    m.apply(&CaptionEvent::Final { utt: 0, text: TEST_TEXT.into() }, measure, width_px);
+    let lines = m.display_lines(measure, width_px);
+    let n = lines.len().min(max_lines.max(1));
+    lines.into_iter().take(n).collect()
+}
+
+/// Test pattern for lining up the chroma key, drawn over the key colour and the sample captions:
+/// frame edge and corner triangles (cropping/scaling), smooth ramps from the key colour to white and
+/// to black (key clip, gain and spill), a black-to-white ramp and a stepped grey wedge, a moving
+/// marker (output is live and smooth) and an info panel.
+pub fn draw_test_pattern(painter: &Painter, rect: Rect, style: &Style, scale: f32, info: &[String], t_secs: f64) {
+    let px = |v: f32| v / scale; // output pixels -> screen units
+    let w = rect.width();
+    let h = rect.height();
+    let white = Color32::WHITE;
+    let black = Color32::BLACK;
+    let label = |p: Pos2, text: &str, align: egui::Align2| {
+        let font = FontId::new(px(15.0).max(6.0), FontFamily::Name(crate::theme::SEMIBOLD.into()));
+        let g = painter.layout_no_wrap(text.to_string(), font, white);
+        let r = align.anchor_size(p, g.size());
+        painter.rect_filled(r.expand(px(3.0)), px(3.0), Color32::from_black_alpha(200));
+        painter.galley(r.min, g, white);
+    };
+
+    // frame edge: a 1-pixel border and corner marks show cropping or scaling on the mixer
+    painter.rect_stroke(rect.shrink(px(0.5)), 0.0, egui::Stroke::new(px(1.0), white), egui::StrokeKind::Middle);
+    // corner triangles: the right angle sits exactly on the corner pixel, so a cropped or
+    // overscanned picture shows as a blunted or missing tip
+    let tri = px(64.0);
+    for (cx, cy, sx, sy) in [(rect.left(), rect.top(), 1.0, 1.0), (rect.right(), rect.top(), -1.0, 1.0), (rect.left(), rect.bottom(), 1.0, -1.0), (rect.right(), rect.bottom(), -1.0, -1.0)] {
+        let c = Pos2::new(cx, cy);
+        painter.add(egui::Shape::convex_polygon(vec![c, c + Vec2::new(sx * tri, 0.0), c + Vec2::new(0.0, sy * tri)], white, egui::Stroke::NONE));
+    }
+
+    // ramps, centred: no outlines, so the key end of each ramp disappears into the background
+    let key = Color32::from_rgb(style.key.r(), style.key.g(), style.key.b());
+    let ramp_w = w * 0.72;
+    let band_h = h * 0.07;
+    let gap = h * 0.045;
+    let x0 = rect.center().x - ramp_w / 2.0;
+    let mut y = rect.top() + h * 0.2;
+    let ramps: [(&str, Color32, Color32); 3] = [("Background to white", key, white), ("Background to black", key, black), ("Black to white", black, white)];
+    for (name, a, b) in ramps {
+        let r = Rect::from_min_size(Pos2::new(x0, y), Vec2::new(ramp_w, band_h));
+        ramp(painter, r, a, b);
+        label(Pos2::new(r.left(), r.top() - px(6.0)), name, egui::Align2::LEFT_BOTTOM);
+        y += band_h + gap;
+    }
+    // stepped grey wedge: exact 10% steps for the keyer's clip on black, greys and white
+    let steps = 11;
+    let sw = ramp_w / steps as f32;
+    let wedge = Rect::from_min_size(Pos2::new(x0, y), Vec2::new(ramp_w, band_h * 0.7));
+    for i in 0..steps {
+        let v = (i as f32 / (steps - 1) as f32 * 255.0).round() as u8;
+        painter.rect_filled(Rect::from_min_size(Pos2::new(wedge.left() + sw * i as f32, wedge.top()), Vec2::new(sw, wedge.height())), 0.0, Color32::from_gray(v));
+    }
+    label(Pos2::new(wedge.left(), wedge.top() - px(6.0)), "Grey steps 0–100%", egui::Align2::LEFT_BOTTOM);
+    // percentage scale under the wedge, shared by every ramp above
+    let font = FontId::new(px(13.0).max(6.0), FontFamily::Name(crate::theme::SEMIBOLD.into()));
+    for i in 0..=4 {
+        let u = i as f32 / 4.0;
+        let x = wedge.left() + u * ramp_w;
+        let g = painter.layout_no_wrap(format!("{}%", i * 25), font.clone(), white);
+        let align = match i {
+            0 => egui::Align2::LEFT_TOP,
+            4 => egui::Align2::RIGHT_TOP,
+            _ => egui::Align2::CENTER_TOP,
+        };
+        let r = align.anchor_size(Pos2::new(x, wedge.bottom() + px(6.0)), g.size());
+        painter.rect_filled(r.expand(px(2.0)), px(2.0), Color32::from_black_alpha(200));
+        painter.galley(r.min, g, white);
+    }
+
+    // moving marker: proves the output is live and shows judder or tearing
+    let track = Rect::from_min_size(Pos2::new(x0, wedge.bottom() + px(40.0)), Vec2::new(ramp_w, px(16.0)));
+    painter.line_segment([track.left_center(), track.right_center()], egui::Stroke::new(px(1.0).max(0.5), Color32::from_gray(210)));
+    let phase = (t_secs % 4.0) / 2.0;
+    let u = if phase < 1.0 { phase } else { 2.0 - phase } as f32;
+    let mx = track.left() + u * (track.width() - track.height());
+    painter.rect_filled(Rect::from_min_size(Pos2::new(mx, track.top()), Vec2::splat(track.height())), px(2.0), white);
+
+    // info panel, top left
+    let x = rect.left() + w * 0.04;
+    let mut y = rect.top() + h * 0.05;
+    let lines: Vec<_> = info
+        .iter()
+        .enumerate()
+        .map(|(i, l)| {
+            let font = if i == 0 { FontId::new(px(22.0).max(7.0), FontFamily::Name(crate::theme::HEADING.into())) } else { FontId::proportional(px(16.0).max(6.0)) };
+            painter.layout_no_wrap(l.clone(), font, white)
+        })
+        .collect();
+    let pw = lines.iter().map(|g| g.size().x).fold(0.0, f32::max) + px(28.0);
+    let ph = lines.iter().map(|g| g.size().y + px(4.0)).sum::<f32>() + px(20.0);
+    let panel = Rect::from_min_size(Pos2::new(x, y), Vec2::new(pw, ph));
+    painter.rect_filled(panel, px(6.0), Color32::from_rgb(0x14, 0x14, 0x14));
+    crate::theme::logo(painter, Rect::from_min_size(panel.min + Vec2::new(px(12.0), px(9.0)), Vec2::splat(px(22.0))));
+    y += px(10.0);
+    for (i, g) in lines.into_iter().enumerate() {
+        let gx = if i == 0 { x + px(38.0) } else { x + px(14.0) };
+        let gh = g.size().y;
+        painter.galley(Pos2::new(gx, y), g, white);
+        y += gh + px(4.0);
+    }
+}
+
+/// Smooth horizontal ramp from `a` (left) to `b` (right), mixed in sRGB in narrow columns so
+/// it's even whatever space the renderer interpolates vertex colours in.
+fn ramp(p: &Painter, r: Rect, a: Color32, b: Color32) {
+    let n = 64;
+    let mut mesh = egui::Mesh::default();
+    for i in 0..=n {
+        let u = i as f32 / n as f32;
+        let x = r.left() + u * r.width();
+        let c = mix(a, b, u);
+        mesh.colored_vertex(Pos2::new(x, r.top()), c);
+        mesh.colored_vertex(Pos2::new(x, r.bottom()), c);
+        if i > 0 {
+            let k = (i * 2) as u32;
+            mesh.add_triangle(k - 2, k - 1, k);
+            mesh.add_triangle(k - 1, k + 1, k);
+        }
+    }
+    p.add(egui::Shape::mesh(mesh));
+}
+
+/// Linear sRGB mix from `a` to `b`.
+pub fn mix(a: Color32, b: Color32, t: f32) -> Color32 {
+    let t = t.clamp(0.0, 1.0);
+    let m = |x: u8, y: u8| (x as f32 + (y as f32 - x as f32) * t).round() as u8;
+    Color32::from_rgb(m(a.r(), b.r()), m(a.g(), b.g()), m(a.b(), b.b()))
+}
+
+fn snap_rect(r: Rect, ppp: f32) -> Rect {
+    let s = |v: f32| (v * ppp).round() / ppp;
+    Rect::from_min_max(Pos2::new(s(r.min.x), s(r.min.y)), Pos2::new(s(r.max.x), s(r.max.y)))
+}
+
 /// Draw captions into `rect` (screen units). `scale` = output pixels per screen unit.
 pub fn draw(painter: &Painter, rect: Rect, lines: &[DisplayLine], offset_lines: f32, style: &Style, scale: f32, ppp: f32) {
-    // overdraw past the edges so edge feathering never blends with anything but green
-    painter.rect_filled(rect.expand(4.0), 0.0, GREEN);
-    if lines.is_empty() {
+    // overdraw past the edges so edge feathering never blends with anything but the key colour
+    painter.rect_filled(rect.expand(4.0), 0.0, style.key);
+    if lines.is_empty() || style.alpha <= 0.002 {
         return;
     }
+    // fades are drawn as opaque mixes with the key colour (what a keyer sees as partial transparency)
+    let fade = |c: Color32| mix(style.key, c, style.alpha);
     let font = font_id(scale, style);
     let lh = style.font_px * style.line_spacing / scale;
     let w = rect.width();
@@ -263,8 +485,9 @@ pub fn draw(painter: &Painter, rect: Rect, lines: &[DisplayLine], offset_lines: 
     let bottom = (rect.top() + h * style.vertical_pos).min(bottom_limit);
     let ol = style.outline_px / scale;
     let block_top = (bottom - lh * style.max_lines as f32).max(top_limit - ol);
+    let pad = if style.box_fill.is_some() { style.box_pad / scale } else { Vec2::ZERO };
     // hard clip: top of the N-line block; below lets the new line rise in
-    let clip = Rect::from_min_max(Pos2::new(rect.left(), block_top - ol), Pos2::new(rect.right(), (bottom + lh + ol).min(rect.bottom())));
+    let clip = Rect::from_min_max(Pos2::new(rect.left(), block_top - ol - pad.y), Pos2::new(rect.right(), (bottom + lh + ol + pad.y).min(rect.bottom())));
     let p = painter.with_clip_rect(clip.intersect(rect));
     // the line scrolling out is only drawn while the roll-up runs
     let extra = usize::from(offset_lines > 0.001);
@@ -284,34 +507,113 @@ pub fn draw(painter: &Painter, rect: Rect, lines: &[DisplayLine], offset_lines: 
             }
         }
     }
-    for (i, line) in shown.iter().enumerate() {
-        let from_bottom = (shown.len() - 1 - i) as f32;
-        let y = bottom - (from_bottom + 1.0) * lh + offset_lines * lh;
-        let galley = p.layout_no_wrap(line.text.clone(), font.clone(), Color32::WHITE);
+    let snap = |v: f32| (v * ppp).round() / ppp;
+    let galleys: Vec<_> = shown.iter().map(|l| p.layout_no_wrap(l.text.clone(), font.clone(), Color32::WHITE)).collect();
+    let radius = style.box_radius / scale;
+    let line_y = |i: usize| bottom - ((shown.len() - 1 - i) as f32 + 1.0) * lh + offset_lines * lh;
+    if let Some(fill) = style.box_fill {
+        // text band of one line: glyph height, centred in the line pitch
+        let gh = galleys.first().map(|g| g.size().y).unwrap_or(lh).min(lh);
+        let band = |y: f32| (y + (lh - gh) / 2.0, y + (lh + gh) / 2.0);
+        if style.box_block {
+            // fixed block for the settled lines; the outgoing line slides under the clip
+            let n = shown.len() - extra;
+            let gw = galleys[extra..].iter().map(|g| g.size().x).fold(0.0, f32::max);
+            if n > 0 && gw > 0.0 {
+                let top = band(bottom - n as f32 * lh).0;
+                let bot = band(bottom - lh).1;
+                let r = Rect::from_min_max(Pos2::new(center_x - gw / 2.0, top), Pos2::new(center_x + gw / 2.0, bot)).expand2(pad + Vec2::splat(ol));
+                p.rect_filled(snap_rect(r, ppp), radius, fade(fill));
+            }
+        } else {
+            for (i, g) in galleys.iter().enumerate() {
+                if g.size().x <= 0.0 {
+                    continue;
+                }
+                let (t, b) = band(line_y(i));
+                let r = Rect::from_min_max(Pos2::new(center_x - g.size().x / 2.0, t), Pos2::new(center_x + g.size().x / 2.0, b)).expand2(pad + Vec2::splat(ol));
+                p.rect_filled(snap_rect(r, ppp), radius, fade(fill));
+            }
+        }
+    }
+    for (i, galley) in galleys.into_iter().enumerate() {
+        let y = line_y(i);
         let gw = galley.size().x;
         let gh = galley.size().y;
         let x = center_x - gw / 2.0;
-        let snap = |v: f32| (v * ppp).round() / ppp;
         let pos = Pos2::new(snap(x), snap(y + (lh - gh) / 2.0));
         for o in &offsets {
-            p.galley_with_override_text_color(pos + *o, galley.clone(), Color32::BLACK);
+            p.galley_with_override_text_color(pos + *o, galley.clone(), fade(Color32::BLACK));
         }
-        p.galley(pos, galley, Color32::WHITE);
+        p.galley_with_override_text_color(pos, galley, fade(Color32::WHITE));
     }
 }
 
 // ---------- fonts ----------
 
-pub const FONT_CHOICES: &[(&str, &[&str])] = &[
-    ("Arial Bold", &["arialbd.ttf", "Arial Bold.ttf"]),
-    ("Arial Black", &["ariblk.ttf", "Arial Black.ttf"]),
-    ("Segoe UI Bold", &["segoeuib.ttf"]),
-    ("Segoe UI Black", &["seguibl.ttf"]),
-    ("Calibri Bold", &["calibrib.ttf"]),
-    ("Verdana Bold", &["verdanab.ttf", "Verdana Bold.ttf"]),
-    ("Tahoma Bold", &["tahomabd.ttf", "Tahoma Bold.ttf"]),
-    ("Trebuchet MS Bold", &["trebucbd.ttf", "Trebuchet MS Bold.ttf"]),
+pub const INTER: &[u8] = include_bytes!("../assets/fonts/Inter-Variable.ttf");
+pub const OXANIUM: &[u8] = include_bytes!("../assets/fonts/Oxanium-Variable.ttf");
+
+/// Caption font families: variable files (any weight on the `wght` axis) are tried first,
+/// then static files per weight. File names cover Windows and macOS.
+pub struct Family {
+    pub name: &'static str,
+    pub variable: &'static [&'static str],
+    pub statics: &'static [(u16, &'static [&'static str])],
+}
+
+pub const FAMILIES: &[Family] = &[
+    Family { name: "Inter (built in)", variable: &[], statics: &[] },
+    Family { name: "Oxanium (built in)", variable: &[], statics: &[] },
+    Family {
+        name: "Segoe UI",
+        variable: &["SegUIVar.ttf"],
+        statics: &[(300, &["segoeuil.ttf"]), (400, &["segoeui.ttf"]), (600, &["seguisb.ttf"]), (700, &["segoeuib.ttf"]), (900, &["seguibl.ttf"])],
+    },
+    Family { name: "Bahnschrift", variable: &["bahnschrift.ttf"], statics: &[] },
+    Family { name: "San Francisco", variable: &["SFNS.ttf"], statics: &[] },
+    Family {
+        name: "Arial",
+        variable: &[],
+        statics: &[(400, &["arial.ttf", "Arial.ttf"]), (700, &["arialbd.ttf", "Arial Bold.ttf"]), (900, &["ariblk.ttf", "Arial Black.ttf"])],
+    },
+    Family { name: "Calibri", variable: &[], statics: &[(300, &["calibril.ttf"]), (400, &["calibri.ttf"]), (700, &["calibrib.ttf"])] },
+    Family { name: "Verdana", variable: &[], statics: &[(400, &["verdana.ttf", "Verdana.ttf"]), (700, &["verdanab.ttf", "Verdana Bold.ttf"])] },
+    Family { name: "Tahoma", variable: &[], statics: &[(400, &["tahoma.ttf", "Tahoma.ttf"]), (700, &["tahomabd.ttf", "Tahoma Bold.ttf"])] },
+    Family { name: "Trebuchet MS", variable: &[], statics: &[(400, &["trebuc.ttf", "Trebuchet MS.ttf"]), (700, &["trebucbd.ttf", "Trebuchet MS Bold.ttf"])] },
 ];
+
+/// Weights a font offers.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Weights {
+    /// Variable font: any weight in this range.
+    Range(u16, u16),
+    /// Static files at these weights.
+    Steps(Vec<u16>),
+}
+
+impl Weights {
+    pub fn nearest(&self, w: u16) -> u16 {
+        match self {
+            Weights::Range(a, b) => w.clamp(*a, *b),
+            Weights::Steps(v) => v.iter().copied().min_by_key(|x| (*x as i32 - w as i32).abs()).unwrap_or(w),
+        }
+    }
+}
+
+pub fn weight_name(w: u16) -> &'static str {
+    match w {
+        0..=149 => "Thin",
+        150..=249 => "Extra Light",
+        250..=349 => "Light",
+        350..=449 => "Regular",
+        450..=549 => "Medium",
+        550..=649 => "Semibold",
+        650..=749 => "Bold",
+        750..=849 => "Extra Bold",
+        _ => "Black",
+    }
+}
 
 fn font_dirs() -> Vec<std::path::PathBuf> {
     let mut v = Vec::new();
@@ -321,46 +623,111 @@ fn font_dirs() -> Vec<std::path::PathBuf> {
     if let Ok(l) = std::env::var("LOCALAPPDATA") {
         v.push(std::path::PathBuf::from(l).join("Microsoft\\Windows\\Fonts"));
     }
+    v.push(crate::config::data_dir().join("fonts"));
     v.push(crate::config::exe_dir().join("fonts"));
+    v.push("/System/Library/Fonts".into());
     v.push("/System/Library/Fonts/Supplemental".into());
     v.push("/Library/Fonts".into());
     v
 }
 
-/// Load the caption font bytes for a configured key or file path.
-pub fn load_font_bytes(key: &str) -> Option<(String, Vec<u8>)> {
-    let p = std::path::Path::new(key);
-    if p.extension().is_some() {
-        let pb = if p.is_absolute() { p.to_path_buf() } else { crate::config::exe_dir().join(p) };
-        if let Ok(b) = std::fs::read(&pb) {
-            return Some((pb.display().to_string(), b));
-        }
-    }
-    let files = FONT_CHOICES.iter().find(|(n, _)| n.eq_ignore_ascii_case(key)).map(|(_, f)| *f).unwrap_or(&["arialbd.ttf", "Arial Bold.ttf"]);
-    for d in font_dirs() {
-        for f in files {
-            let pb = d.join(f);
-            if let Ok(b) = std::fs::read(&pb) {
-                return Some((pb.display().to_string(), b));
-            }
-        }
-    }
-    None
+fn find_file(names: &[&str]) -> Option<std::path::PathBuf> {
+    font_dirs().into_iter().flat_map(|d| names.iter().map(move |n| d.join(n))).find(|p| p.is_file())
 }
 
-pub fn install_fonts(ctx: &egui::Context, key: &str) {
-    let mut defs = egui::FontDefinitions::default();
+fn wght_axis(bytes: &[u8]) -> Option<(u16, u16)> {
+    let fd = egui::FontData::from_owned(bytes.to_vec());
+    fd.variation_axes().into_iter().find(|a| a.tag == egui::epaint::text::Tag::new(b"wght")).map(|a| (a.range.min.round() as u16, a.range.max.round() as u16))
+}
+
+/// A resolved caption font: bytes, where they came from, and the weight axis value to apply.
+pub struct Resolved {
+    pub source: String,
+    pub bytes: std::borrow::Cow<'static, [u8]>,
+    pub wght: Option<f32>,
+}
+
+/// Weights available for a family (or a font file path) on this machine; None if not installed.
+pub fn family_weights(name: &str) -> Option<Weights> {
+    match name {
+        "Inter (built in)" => return Some(Weights::Range(100, 900)),
+        "Oxanium (built in)" => return Some(Weights::Range(200, 800)),
+        _ => {}
+    }
+    if let Some(f) = FAMILIES.iter().find(|f| f.name.eq_ignore_ascii_case(name)) {
+        if let Some(p) = find_file(f.variable) {
+            if let Some((a, b)) = std::fs::read(p).ok().as_deref().and_then(wght_axis) {
+                return Some(Weights::Range(a.max(100), b.min(950)));
+            }
+        }
+        let steps: Vec<u16> = f.statics.iter().filter(|(_, n)| find_file(n).is_some()).map(|(w, _)| *w).collect();
+        return (!steps.is_empty()).then_some(Weights::Steps(steps));
+    }
+    let bytes = std::fs::read(font_path(name)?).ok()?;
+    Some(match wght_axis(&bytes) {
+        Some((a, b)) => Weights::Range(a.max(100), b.min(950)),
+        None => Weights::Steps(vec![]),
+    })
+}
+
+fn font_path(key: &str) -> Option<std::path::PathBuf> {
+    let p = std::path::Path::new(key);
+    p.extension()?;
+    let pb = if p.is_absolute() { p.to_path_buf() } else { crate::config::data_dir().join(p) };
+    pb.is_file().then_some(pb)
+}
+
+/// Load the caption font for a family (or file path) at a weight.
+pub fn resolve_font(name: &str, weight: u16) -> Option<Resolved> {
+    let w = weight as f32;
+    match name {
+        "Inter (built in)" => return Some(Resolved { source: name.into(), bytes: INTER.into(), wght: Some(w.clamp(100.0, 900.0)) }),
+        "Oxanium (built in)" => return Some(Resolved { source: name.into(), bytes: OXANIUM.into(), wght: Some(w.clamp(200.0, 800.0)) }),
+        _ => {}
+    }
+    let load = |p: std::path::PathBuf| std::fs::read(&p).ok().map(|b| (p.display().to_string(), b));
+    if let Some(f) = FAMILIES.iter().find(|f| f.name.eq_ignore_ascii_case(name)) {
+        if let Some((src, b)) = find_file(f.variable).and_then(load) {
+            if let Some((a, z)) = wght_axis(&b) {
+                return Some(Resolved { source: src, bytes: b.into(), wght: Some(w.clamp(a as f32, z as f32)) });
+            }
+        }
+        let best = f.statics.iter().filter(|(_, n)| find_file(n).is_some()).min_by_key(|(sw, _)| (*sw as i32 - weight as i32).abs())?;
+        let (src, b) = find_file(best.1).and_then(load)?;
+        return Some(Resolved { source: src, bytes: b.into(), wght: None });
+    }
+    let (src, b) = font_path(name).and_then(load)?;
+    let wght = wght_axis(&b).map(|(a, z)| w.clamp(a as f32, z as f32));
+    Some(Resolved { source: src, bytes: b.into(), wght })
+}
+
+fn with_wght(bytes: std::borrow::Cow<'static, [u8]>, wght: Option<f32>) -> egui::FontData {
+    let fd = match bytes {
+        std::borrow::Cow::Borrowed(b) => egui::FontData::from_static(b),
+        std::borrow::Cow::Owned(v) => egui::FontData::from_owned(v),
+    };
+    match wght {
+        Some(w) => fd.tweak(egui::FontTweak { coords: egui::epaint::text::VariationCoords::new([("wght", w)]), ..Default::default() }),
+        None => fd,
+    }
+}
+
+pub fn install_fonts(ctx: &egui::Context, name: &str, weight: u16) {
+    let mut defs = crate::theme::font_definitions();
     let mut family = Vec::new();
-    match load_font_bytes(key) {
-        Some((path, bytes)) => {
-            tracing::info!("caption font: {path}");
-            defs.font_data.insert("caption_font".into(), std::sync::Arc::new(egui::FontData::from_owned(bytes)));
+    match resolve_font(name, weight) {
+        Some(r) => {
+            tracing::info!("caption font: {} weight {:?}", r.source, r.wght);
+            defs.font_data.insert("caption_font".into(), std::sync::Arc::new(with_wght(r.bytes, r.wght)));
             family.push("caption_font".to_string());
         }
-        None => tracing::warn!("caption font '{key}' not found; using built-in font"),
+        None => tracing::warn!("caption font '{name}' not found; using built-in Inter"),
     }
+    // Inter at the same weight as fallback, so a missing glyph or font never shows as a box
+    defs.font_data.insert("caption_fallback".into(), std::sync::Arc::new(with_wght(INTER.into(), Some(weight.clamp(100, 900) as f32))));
+    family.push("caption_fallback".into());
     if let Some(fallback) = defs.families.get(&FontFamily::Proportional).cloned() {
-        family.extend(fallback);
+        family.extend(fallback.into_iter().filter(|f| f != "inter400"));
     }
     defs.families.insert(FontFamily::Name(CAPTION_FAMILY.into()), family);
     ctx.set_fonts(defs);
@@ -409,6 +776,48 @@ mod tests {
         assert_eq!(texts(&c), vec!["four five".to_string()]);
         c.apply(&Partial { utt: 4, text: "next".into() }, &m, 200.0);
         assert_eq!(texts(&c), vec!["four five next".to_string()]);
+    }
+
+    #[test]
+    fn late_punctuation_glues_to_previous_utterance() {
+        let mut c = CaptionModel::default();
+        c.apply(&Final { utt: 1, text: "stand before you today".into() }, &m, 2000.0);
+        c.apply(&Partial { utt: 2, text: ". Today you".into() }, &m, 2000.0);
+        let shown: Vec<String> = c.display_lines(&m, 2000.0).into_iter().map(|l| l.text).collect();
+        assert_eq!(shown, vec!["stand before you today. Today you"]);
+        c.apply(&Final { utt: 2, text: ". Today you leave".into() }, &m, 2000.0);
+        let shown: Vec<String> = c.display_lines(&m, 2000.0).into_iter().map(|l| l.text).collect();
+        assert_eq!(shown, vec!["stand before you today. Today you leave"]);
+    }
+
+    #[test]
+    fn final_that_disagrees_replaces_its_utterance_only() {
+        let mut c = CaptionModel::default();
+        c.apply(&Final { utt: 1, text: "Hello there.".into() }, &m, 2000.0);
+        for t in ["we are gathered", "we are gathered hear", "we are gathered hear to"] {
+            c.apply(&Partial { utt: 2, text: t.into() }, &m, 2000.0);
+        }
+        c.apply(&Final { utt: 2, text: "We are gathered here today.".into() }, &m, 2000.0);
+        let shown: Vec<String> = c.display_lines(&m, 2000.0).into_iter().map(|l| l.text).collect();
+        assert_eq!(shown, vec!["Hello there. We are gathered here today."]);
+    }
+
+    #[test]
+    fn box_mixes_with_key_green() {
+        const G: [u8; 3] = [0, 255, 0];
+        assert_eq!(over_key([0, 0, 0], 1.0, G), Color32::from_rgb(0, 0, 0));
+        assert_eq!(over_key([0, 0, 0], 0.6, G), Color32::from_rgb(0, 102, 0));
+        assert_eq!(over_key([20, 50, 150], 0.5, G), Color32::from_rgb(10, 153, 75));
+        let mut cfg = crate::config::Config::default();
+        cfg.captions.box_color = [10, 240, 30];
+        assert_eq!(cfg.clone().sanitized().captions.box_color, [10, 30, 30]);
+        // blue key: a blue-heavy box is toned down instead, green is fine
+        cfg.captions.key_color = [0, 0, 255];
+        cfg.captions.box_color = [20, 50, 200];
+        assert_eq!(cfg.clone().sanitized().captions.box_color, [20, 50, 50]);
+        cfg.captions.key_color = [0, 0, 0];
+        cfg.captions.box_color = [10, 240, 30];
+        assert_eq!(cfg.sanitized().captions.box_color, [10, 240, 30]);
     }
 
     #[test]

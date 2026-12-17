@@ -1,0 +1,33 @@
+{
+	"$schema": "../node_modules/@companion-module/base/assets/manifest.schema.json",
+	"type": "connection",
+	"id": "event-engineering-subordinate",
+	"name": "Event Engineering: Subordinate",
+	"shortname": "subordinate",
+	"description": "Control Subordinate offline live captioning: start and stop, show and hide captions, freeze, clear, test pattern, with live status feedback.",
+	"version": "0.0.0",
+	"license": "MIT",
+	"repository": "git+https://github.com/Event-Engineering/Subordinate.git",
+	"bugs": "https://github.com/Event-Engineering/Subordinate/issues",
+	"maintainers": [
+		{
+			"name": "Event Engineering"
+		}
+	],
+	"runtime": {
+		"type": "node22",
+		"api": "nodejs-ipc",
+		"apiVersion": "0.0.0",
+		"entrypoint": "../dist/main.js"
+	},
+	"legacyIds": [],
+	"manufacturer": "Event Engineering",
+	"products": ["Subordinate"],
+	"keywords": ["captions", "subtitles", "speech to text", "transcription", "accessibility"],
+	"bonjourQueries": {
+		"bonjour_host": {
+			"type": "subordinate",
+			"protocol": "udp"
+		}
+	}
+}

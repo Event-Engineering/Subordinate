@@ -64,6 +64,9 @@ pub struct EngineConfig {
     pub vad_min_speech_ms: u32,
     /// Start captioning as soon as the app launches.
     pub autostart: bool,
+    /// Re-transcribe each finished sentence with Parakeet for better words and punctuation.
+    pub second_pass: bool,
+    pub parakeet_dir: String,
 }
 
 impl Default for EngineConfig {
@@ -79,6 +82,8 @@ impl Default for EngineConfig {
             vad_preroll_ms: 400,
             vad_min_speech_ms: 120,
             autostart: true,
+            second_pass: true,
+            parakeet_dir: "models/parakeet-tdt-0.6b-v2-int8".into(),
         }
     }
 }
@@ -89,8 +94,10 @@ pub struct CaptionConfig {
     /// Monitor index (winit/EnumDisplayMonitors order) and its device name for re-matching.
     pub display_index: usize,
     pub display_name: String,
-    /// Font key (see fonts.rs) or a path to a .ttf/.otf file.
+    /// Font family (see captions::FAMILIES) or a path to a .ttf/.otf file.
     pub font: String,
+    /// 100 (thin) to 900 (black). Any value on a variable font; nearest installed weight otherwise.
+    pub font_weight: u16,
     /// Sizes are in output pixels.
     pub font_size_px: f32,
     pub outline_px: f32,
@@ -106,28 +113,83 @@ pub struct CaptionConfig {
     pub silence_clear_secs: f32,
     /// Roll-up animation time.
     pub rollup_ms: u32,
+    /// Fade time when captions are shown or hidden.
+    pub fade_ms: u32,
     /// Hide the output window if its monitor disappears.
     pub hide_when_display_missing: bool,
+    /// Output background (key) colour, sRGB.
+    pub key_color: [u8; 3],
+    /// Background box behind the text.
+    pub box_enabled: bool,
+    pub box_style: BoxStyle,
+    /// sRGB; never green-dominant (see sanitized).
+    pub box_color: [u8; 3],
+    /// 0 = invisible, 1 = solid. Below 1 it is mixed with the key green.
+    pub box_opacity: f32,
+    pub box_pad_x_px: f32,
+    pub box_pad_y_px: f32,
+    pub box_radius_px: f32,
 }
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum BoxStyle {
+    /// One box per line, hugging the text.
+    Line,
+    /// One box around the whole caption block.
+    Block,
+}
+
+/// The colour channel a chroma key removes (1 = green, 2 = blue, 0 = red), if the key is a strong primary.
+pub fn key_channel(key: [u8; 3]) -> Option<usize> {
+    let (i, &m) = key.iter().enumerate().max_by_key(|(_, v)| **v)?;
+    let rest = key.iter().enumerate().filter(|(j, _)| *j != i).map(|(_, v)| *v).max().unwrap_or(0);
+    (m >= 128 && rest <= m / 3).then_some(i)
+}
+
+/// Output background presets (name, sRGB).
+pub const KEY_COLORS: &[(&str, [u8; 3])] = &[("Green", [0, 255, 0]), ("Blue", [0, 0, 255]), ("Black", [0, 0, 0]), ("Magenta", [255, 0, 255])];
+
+/// Box colour presets (name, sRGB).
+pub const BOX_COLORS: &[(&str, [u8; 3])] = &[
+    ("Black", [0, 0, 0]),
+    ("Charcoal", [40, 40, 40]),
+    ("Grey", [90, 90, 90]),
+    ("Navy", [10, 20, 70]),
+    ("Royal blue", [20, 50, 150]),
+    ("Purple", [70, 20, 100]),
+    ("Maroon", [100, 10, 30]),
+    ("Red", [170, 20, 30]),
+];
 
 impl Default for CaptionConfig {
     fn default() -> Self {
         Self {
             display_index: 1,
             display_name: String::new(),
-            font: "Arial Bold".into(),
+            font: "Inter (built in)".into(),
+            font_weight: 700,
             font_size_px: 64.0,
             outline_px: 6.0,
             line_spacing: 1.15,
             vertical_pos: 0.90,
             safe_left: 0.10,
             safe_right: 0.10,
-            safe_top: 0.10,
-            safe_bottom: 0.10,
+            safe_top: 0.0,
+            safe_bottom: 0.0,
             max_lines: 2,
             silence_clear_secs: 6.0,
             rollup_ms: 220,
+            fade_ms: 500,
             hide_when_display_missing: true,
+            key_color: [0, 255, 0],
+            box_enabled: false,
+            box_style: BoxStyle::Line,
+            box_color: [0, 0, 0],
+            box_opacity: 0.6,
+            box_pad_x_px: 18.0,
+            box_pad_y_px: 4.0,
+            box_radius_px: 6.0,
         }
     }
 }
@@ -138,32 +200,144 @@ pub struct Config {
     pub audio: AudioConfig,
     pub engine: EngineConfig,
     pub captions: CaptionConfig,
+    pub ui: UiConfig,
+    pub osc: OscConfig,
+    pub updates: UpdatesConfig,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct UpdatesConfig {
+    /// Look for a newer release in the background (it is only ever offered, never installed by itself).
+    pub check: bool,
+    /// Release feed: a latest.json written by CI.
+    pub url: String,
+}
+
+impl Default for UpdatesConfig {
+    fn default() -> Self {
+        Self { check: true, url: crate::update::DEFAULT_FEED.into() }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum ThemeChoice {
+    #[default]
+    System,
+    Light,
+    Dark,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct UiConfig {
+    /// Control window theme; follows the OS by default.
+    pub theme: ThemeChoice,
+    /// Settings panel open; hide it once configured for a bigger preview.
+    pub settings_open: bool,
+    /// Interface size as a zoom factor; 0 = auto (grows with the window).
+    pub scale: f32,
+    /// Settings panel width in points; only changes when dragged.
+    pub settings_width: f32,
+    /// Transcript text size in points (control window only).
+    pub transcript_size: f32,
+}
+
+impl Default for UiConfig {
+    fn default() -> Self {
+        Self { theme: ThemeChoice::System, settings_open: true, scale: 0.0, settings_width: 440.0, transcript_size: 16.0 }
+    }
+}
+
+/// OSC remote control (e.g. Bitfocus Companion's Generic OSC module).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct OscConfig {
+    pub enabled: bool,
+    /// UDP port to listen on (all interfaces).
+    pub port: u16,
+    /// Optional "host:port" that receives state feedback once a second and after each change.
+    pub feedback: String,
+}
+
+impl Default for OscConfig {
+    fn default() -> Self {
+        Self { enabled: true, port: 9000, feedback: String::new() }
+    }
+}
+
+/// Folder holding the exe, or on macOS the folder holding Subordinate.app.
 pub fn exe_dir() -> PathBuf {
-    std::env::current_exe()
+    let dir = std::env::current_exe()
         .ok()
         .and_then(|p| p.parent().map(Path::to_path_buf))
-        .unwrap_or_else(|| PathBuf::from("."))
+        .unwrap_or_else(|| PathBuf::from("."));
+    if dir.ends_with("Contents/MacOS") {
+        if let Some(app_parent) = dir.parent().and_then(Path::parent).and_then(Path::parent) {
+            return app_parent.to_path_buf();
+        }
+    }
+    dir
 }
 
-/// Resolve a configured path relative to the exe folder.
+/// Where settings, logs, models and extra fonts live.
+///
+/// - `SUBORDINATE_HOME` if set.
+/// - Portable: the folder beside the app, if it already holds `subordinate.toml`, `models/` or a
+///   `portable` marker file (how earlier versions, and copied show folders, are laid out).
+/// - Otherwise the per-user data folder, so the app itself can be a single file anywhere
+///   (even read-only, like a Mac app opened from Downloads or a Windows install folder):
+///   macOS `~/Library/Application Support/Subordinate`, Windows `%LOCALAPPDATA%\Subordinate`,
+///   elsewhere `$XDG_DATA_HOME/subordinate` or `~/.local/share/subordinate`.
+pub fn data_dir() -> PathBuf {
+    static DIR: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+    DIR.get_or_init(|| {
+        if let Some(h) = std::env::var_os("SUBORDINATE_HOME").filter(|h| !h.is_empty()) {
+            return PathBuf::from(h);
+        }
+        let beside = exe_dir();
+        if ["subordinate.toml", "models", "portable"].iter().any(|f| beside.join(f).exists()) {
+            return beside;
+        }
+        user_data_dir().unwrap_or(beside)
+    })
+    .clone()
+}
+
+pub fn is_portable() -> bool {
+    data_dir() == exe_dir()
+}
+
+fn user_data_dir() -> Option<PathBuf> {
+    let env = |k: &str| std::env::var_os(k).filter(|v| !v.is_empty()).map(PathBuf::from);
+    if cfg!(target_os = "macos") {
+        env("HOME").map(|h| h.join("Library/Application Support/Subordinate"))
+    } else if cfg!(windows) {
+        env("LOCALAPPDATA").map(|d| d.join("Subordinate"))
+    } else {
+        env("XDG_DATA_HOME").map(|d| d.join("subordinate")).or_else(|| env("HOME").map(|h| h.join(".local/share/subordinate")))
+    }
+}
+
+/// Resolve a configured path relative to the data folder.
 pub fn resolve(p: &str) -> PathBuf {
     let pb = PathBuf::from(p);
     if pb.is_absolute() {
         pb
     } else {
-        exe_dir().join(pb)
+        data_dir().join(pb)
     }
 }
 
 pub fn config_path() -> PathBuf {
-    exe_dir().join("subordinate.toml")
+    data_dir().join("subordinate.toml")
 }
 
 impl Config {
     pub fn load() -> Self {
         let path = config_path();
+        let _ = std::fs::create_dir_all(data_dir());
         match std::fs::read_to_string(&path) {
             Ok(s) => match toml::from_str::<Config>(&s) {
                 Ok(c) => c.sanitized(),
@@ -191,15 +365,41 @@ impl Config {
 
     pub fn sanitized(mut self) -> Self {
         let c = &mut self.captions;
+        // older configs named the weight in the font ("Arial Bold")
+        for (suffix, w) in [(" Black", 900), (" Bold", 700), (" SemiBold", 600)] {
+            if let Some(f) = c.font.strip_suffix(suffix).map(str::to_string) {
+                c.font = if f == "Inter" { "Inter (built in)".into() } else { f };
+                c.font_weight = w;
+            }
+        }
+        if c.font.starts_with("Inter SemiBold") {
+            c.font = "Inter (built in)".into();
+            c.font_weight = 600;
+        }
+        c.font_weight = c.font_weight.clamp(100, 950);
         c.font_size_px = c.font_size_px.clamp(12.0, 300.0);
         c.outline_px = c.outline_px.clamp(0.0, 30.0);
         c.line_spacing = c.line_spacing.clamp(0.8, 2.5);
         c.vertical_pos = c.vertical_pos.clamp(0.1, 1.0);
-        for m in [&mut c.safe_left, &mut c.safe_right, &mut c.safe_top, &mut c.safe_bottom] {
-            *m = m.clamp(0.0, 0.4);
-        }
+        // placement is just position (bottom of the block) and width, centred: the old separate
+        // top/bottom margins only fought the position setting, so they're retired
+        c.safe_top = 0.0;
+        c.safe_bottom = 0.0;
+        let side = ((c.safe_left + c.safe_right) / 2.0).clamp(0.0, 0.3);
+        c.safe_left = side;
+        c.safe_right = side;
         c.max_lines = c.max_lines.clamp(1, 6);
         c.silence_clear_secs = c.silence_clear_secs.clamp(0.5, 120.0);
+        c.fade_ms = c.fade_ms.min(2000);
+        c.box_opacity = c.box_opacity.clamp(0.0, 1.0);
+        c.box_pad_x_px = c.box_pad_x_px.clamp(0.0, 100.0);
+        c.box_pad_y_px = c.box_pad_y_px.clamp(0.0, 60.0);
+        c.box_radius_px = c.box_radius_px.clamp(0.0, 60.0);
+        // a box dominated by the key's colour channel would key out
+        if let Some(k) = key_channel(c.key_color) {
+            let others = (0..3).filter(|&i| i != k).map(|i| c.box_color[i]).max().unwrap_or(0);
+            c.box_color[k] = c.box_color[k].min(others);
+        }
         let e = &mut self.engine;
         e.vad_threshold = e.vad_threshold.clamp(0.05, 0.95);
         e.vad_hangover_ms = e.vad_hangover_ms.clamp(100, 3000);

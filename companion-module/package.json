@@ -1,0 +1,33 @@
+{
+	"name": "subordinate",
+	"version": "0.1.0",
+	"description": "Bitfocus Companion module for Subordinate live captioning",
+	"main": "dist/main.js",
+	"type": "module",
+	"private": true,
+	"scripts": {
+		"build": "rimraf dist && tsc -p tsconfig.build.json",
+		"dev": "tsc -p tsconfig.build.json --watch",
+		"test": "npm run build && node --test test/",
+		"lint": "tsc -p tsconfig.json --noEmit",
+		"package": "npm run build && companion-module-build"
+	},
+	"license": "MIT",
+	"repository": {
+		"type": "git",
+		"url": "git+https://github.com/Event-Engineering/Subordinate.git"
+	},
+	"engines": {
+		"node": "^22.20 || ^26"
+	},
+	"dependencies": {
+		"@companion-module/base": "~2.2.2"
+	},
+	"devDependencies": {
+		"@companion-module/tools": "^3.2.2",
+		"@types/node": "^22.19.0",
+		"rimraf": "^6.1.3",
+		"typescript": "~6.0.3"
+	},
+	"prettier": "@companion-module/tools/.prettierrc.json"
+}
