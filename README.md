@@ -6,6 +6,8 @@ CPU: no cloud, no subscription.
 
 [![Build](https://github.com/Event-Engineering/Subordinate/actions/workflows/build.yml/badge.svg)](https://github.com/Event-Engineering/Subordinate/actions/workflows/build.yml)
 
+![Subordinate captioning: the output preview with live captions, the transcript, and the caption text settings](docs/screenshot.png)
+
 ## Install
 
 Download from [Releases](https://github.com/Event-Engineering/Subordinate/releases/latest):

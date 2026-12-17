@@ -35,4 +35,5 @@ audio ─► resample 16 kHz ─► Silero VAD ─► Nemotron or Moonshine ─�
 Rust throughout: ONNX Runtime on the CPU via `ort`, UI in [egui](https://github.com/emilk/egui).
 Engines implement `SpeechEngine` in `src/engine/mod.rs`.
 
-`SUB_SHOTS=<folder>` makes the app save a screenshot of each settings tab, for UI review.
+`SUB_SHOTS=<folder>` makes the app save a screenshot of each settings tab, for UI review
+(`SUB_SHOTS_DELAY=<s>` waits first; with `--play speech.wav` that shows live captions).

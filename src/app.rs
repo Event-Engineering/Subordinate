@@ -300,7 +300,11 @@ impl ControlApp {
             models: crate::models::Downloader::new(),
             models_gen: 0,
             models_ok: ([true; 3], None),
-            shots: std::env::var_os("SUB_SHOTS").map(|d| (std::path::PathBuf::from(d), 0, Instant::now() + Duration::from_secs(3))),
+            shots: std::env::var_os("SUB_SHOTS").map(|d| {
+                // SUB_SHOTS_DELAY=<s>: wait before the first shot (e.g. for captions to appear with --play)
+                let delay = std::env::var("SUB_SHOTS_DELAY").ok().and_then(|v| v.parse().ok()).unwrap_or(3.0f32);
+                (std::path::PathBuf::from(d), 0, Instant::now() + Duration::from_secs_f32(delay))
+            }),
             osc,
             peak_hold: (-90.0, Instant::now()),
             rms_smooth: (-90.0, Instant::now()),
@@ -572,7 +576,8 @@ impl ControlApp {
         let running = self.shared.lock().running;
         let states = self.states();
         let no_audio = running && self.audio.secs_without_signal() > self.cfg.audio.no_audio_warn_secs;
-        let focused = ui.ctx().input(|i| i.focused);
+        // a screenshot run is driven by the app itself, so the window needn't have focus
+        let focused = ui.ctx().input(|i| i.focused) || self.shots.is_some();
         ui.horizontal(|ui| {
             ui.set_min_height(32.0);
             let (r, _) = ui.allocate_exact_size(Vec2::splat(26.0), egui::Sense::hover());
