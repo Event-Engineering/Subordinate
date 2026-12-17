@@ -340,6 +340,6 @@ jobs:
           body: |
             **Windows:** run the setup .exe (no admin needed). Or use the portable zip, which keeps settings and models in its own folder.
             **macOS (Apple Silicon):** open the .dmg and drag Subordinate to Applications. The first time, right-click the app and choose Open.
-            On first launch, Subordinate offers to download its speech models (about 1.7 GB, once). After that it runs offline.
+            On first launch, Subordinate offers to download its speech models (about 1.4 GB, once). After that it runs offline.
             Already running Subordinate? It offers this update under Settings → App → Updates.
             **Bitfocus Companion:** import the companion-module .tgz under Modules (it is also inside the app: Settings → App → Save Companion Module).
