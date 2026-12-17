@@ -8,7 +8,7 @@
 	"scripts": {
 		"build": "rimraf dist && tsc -p tsconfig.build.json",
 		"dev": "tsc -p tsconfig.build.json --watch",
-		"test": "npm run build && node --test test/",
+		"test": "npm run build && node --test \"test/*.test.js\"",
 		"lint": "tsc -p tsconfig.json --noEmit",
 		"package": "npm run build && companion-module-build"
 	},
