@@ -118,11 +118,13 @@ pub fn pump(sh: &mut OnAir, ctx: &egui::Context) {
                         text = rest;
                     }
                 }
+                let after = sh.transcript.back().and_then(|t| t.split_whitespace().last()).is_some_and(crate::captions::ends_sentence);
+                let text = crate::captions::sentence_case(text, after);
                 if !text.is_empty() {
                     if sh.transcript.len() >= TRANSCRIPT_KEEP {
                         sh.transcript.pop_front();
                     }
-                    sh.transcript.push_back(text.to_string());
+                    sh.transcript.push_back(text);
                 }
                 sh.partial.clear();
             }
@@ -1420,7 +1422,10 @@ impl ControlApp {
         let (lines, partial, running, show) = {
             let sh = self.shared.lock();
             // a sentence's closing punctuation can arrive at the head of the next partial
-            let p = sh.partial.trim_start_matches(|c: char| c.is_ascii_punctuation() || c.is_whitespace()).to_string();
+            let lead = sh.partial.split_whitespace().next().is_some_and(|w| captions::is_punct_only(w) && captions::ends_sentence(w));
+            let after = lead || sh.transcript.back().and_then(|t| t.split_whitespace().last()).is_some_and(captions::ends_sentence);
+            let p = sh.partial.trim_start_matches(|c: char| c.is_ascii_punctuation() || c.is_whitespace());
+            let p = captions::sentence_case(p, after);
             (sh.transcript.iter().cloned().collect::<Vec<_>>(), p, sh.running, sh.show)
         };
         ui.horizontal(|ui| {

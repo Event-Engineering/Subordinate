@@ -42,6 +42,41 @@ pub fn is_punct_only(w: &str) -> bool {
     !w.is_empty() && w.chars().all(|c| matches!(c, '.' | ',' | '?' | '!' | ';' | ':' | '…'))
 }
 
+/// Whether a word closes a sentence: ends in . ? or ! (allowing a closing quote or bracket),
+/// but not an abbreviation with dots inside it such as "e.g.".
+pub fn ends_sentence(w: &str) -> bool {
+    let w = w.trim_end_matches(|c: char| matches!(c, '"' | '\'' | '”' | '’' | ')' | ']'));
+    if w.ends_with(['?', '!']) {
+        return true;
+    }
+    w.strip_suffix('.').is_some_and(|stem| !stem.is_empty() && !stem.ends_with('.') && !stem.contains('.'))
+}
+
+/// The word with its first letter capitalised, if it starts with a lower-case letter. Words
+/// with a capital inside already (iPhone, eBay) are left as they are.
+pub fn capitalise(w: &str) -> String {
+    if w.chars().skip(1).any(char::is_uppercase) {
+        return w.to_string();
+    }
+    let mut c = w.chars();
+    match c.next() {
+        Some(f) if f.is_lowercase() => f.to_uppercase().chain(c).collect(),
+        _ => w.to_string(),
+    }
+}
+
+/// Text with every word after a full stop, question mark or exclamation mark capitalised.
+/// `after_sentence` says whether the text before it ended a sentence.
+pub fn sentence_case(text: &str, mut after_sentence: bool) -> String {
+    let mut out = Vec::new();
+    for w in text.split_whitespace() {
+        let w = if after_sentence && !is_punct_only(w) { capitalise(w) } else { w.to_string() };
+        after_sentence = ends_sentence(&w) || (after_sentence && is_punct_only(&w));
+        out.push(w);
+    }
+    out.join(" ")
+}
+
 #[derive(Clone)]
 pub struct DisplayLine {
     pub index: u64,
@@ -161,6 +196,11 @@ impl CaptionModel {
             return;
         }
         self.shown_in_utt += 1;
+        // a new sentence starts with a capital, whatever case the engine gave it
+        let w = match self.lines.iter().rev().find_map(|l| l.last()) {
+            Some(prev) if ends_sentence(prev) => capitalise(&w),
+            _ => w,
+        };
         if self.lines.is_empty() {
             self.lines.push(Vec::new());
         }
@@ -211,12 +251,16 @@ impl CaptionModel {
         if out.is_empty() {
             out.push(DisplayLine { index: idx, text: String::new() });
         }
+        let mut after_sentence = self.lines.iter().rev().find_map(|l| l.last()).is_some_and(|w| ends_sentence(w));
         for w in &self.tentative {
             let last = out.last_mut().unwrap();
             if is_punct_only(w) {
                 glue_punct(&mut last.text, w);
+                after_sentence = ends_sentence(&last.text);
                 continue;
             }
+            let w = &if after_sentence { capitalise(w) } else { w.clone() };
+            after_sentence = ends_sentence(w);
             if last.text.is_empty() {
                 last.text = w.clone();
                 continue;
@@ -632,26 +676,45 @@ fn draw_lines(painter: &Painter, rect: Rect, lines: &[DisplayLine], motion: &mut
         p.layout_job(job)
     };
     let galleys: Vec<_> = shown.iter().map(|l| (layout(l, Color32::BLACK), layout(l, Color32::WHITE))).collect();
-    // centred lines glide to their new width instead of jumping as each word lands
+    // A line is centred, and its box sized, on its visible width: a word fading in counts in
+    // proportion to how far it has faded in, so the line slides over and the box grows with it.
+    // When words are taken away the line glides back rather than jumping.
     let k = 1.0 - (-motion.dt / GLIDE_TAU_SECS).exp();
-    let widths: Vec<f32> = shown
+    let text_w = |t: &str| p.layout_no_wrap(t.to_string(), font.clone(), Color32::WHITE).size().x;
+    // per line: the width it is centred on, and its box in layers (right edge measured from
+    // the text's left edge, and how faded in), widest and faintest first
+    let widths: Vec<(f32, Vec<(f32, f32)>)> = shown
         .iter()
         .zip(&galleys)
         .map(|(l, (_, g))| {
-            let target = g.size().x;
-            let Some(a) = motion.lines.get_mut(&l.index) else { return target };
+            let full = g.size().x;
+            let Some(a) = motion.lines.get_mut(&l.index) else { return (full, vec![(full, 1.0)]) };
+            let mut visible = full;
+            let segs: Vec<(usize, f32)> = a.segs.iter().copied().filter(|s| s.0 < l.text.len()).collect();
+            let mut layers = Vec::new();
+            for (n, &(start, age)) in segs.iter().enumerate().rev() {
+                let end = segs.get(n + 1).map(|s| s.0).unwrap_or(l.text.len());
+                let seg_w = text_w(&l.text[..end]) - text_w(&l.text[..start]);
+                let alpha = smooth(age / WORD_FADE_SECS);
+                visible -= seg_w.max(0.0) * (1.0 - alpha);
+                layers.push((text_w(l.text[..end].trim_end()), alpha));
+            }
+            let settled = segs.first().map_or(full, |s| text_w(l.text[..s.0].trim_end()));
+            if settled > 0.0 {
+                layers.push((settled, 1.0));
+            }
             let w = match a.width {
-                Some(w) if (target - w).abs() > 0.5 / ppp => {
+                Some(w) if visible < w - 0.5 / ppp => {
                     motion.gliding = true;
-                    w + (target - w) * k
+                    w + (visible - w) * k
                 }
-                _ => target,
+                _ => visible,
             };
             a.width = Some(w);
-            w
+            (w, layers)
         })
         .collect();
-    let galleys: Vec<_> = galleys.into_iter().zip(&widths).map(|((o, f), w)| (o, f, *w)).collect();
+    let galleys: Vec<_> = galleys.into_iter().zip(widths).map(|((o, f), (w, layers))| (o, f, w, layers)).collect();
     let radius = style.box_radius / scale;
     let line_y = |i: usize| bottom - ((shown.len() - 1 - i) as f32 + 1.0) * lh + offset_lines * lh;
     if let Some(fill) = style.box_fill {
@@ -674,12 +737,16 @@ fn draw_lines(painter: &Painter, rect: Rect, lines: &[DisplayLine], motion: &mut
                     continue;
                 }
                 let (t, b) = band(line_y(i));
-                let r = Rect::from_min_max(Pos2::new(center_x - g.2 / 2.0, t), Pos2::new(center_x + g.2 / 2.0, b)).expand2(pad + Vec2::splat(ol));
-                p.rect_filled(snap_rect(r, ppp), radius, fade(fill));
+                // each new word brings its own piece of box, fading in with it
+                let left = center_x - g.2 / 2.0;
+                for &(right, a) in &g.3 {
+                    let r = Rect::from_min_max(Pos2::new(left, t), Pos2::new(left + right, b)).expand2(pad + Vec2::splat(ol));
+                    p.rect_filled(snap_rect(r, ppp), radius, fade(mix(style.key, fill, a)));
+                }
             }
         }
     }
-    for (i, (outline, fill, gw)) in galleys.into_iter().enumerate() {
+    for (i, (outline, fill, gw, _)) in galleys.into_iter().enumerate() {
         let y = line_y(i);
         let gh = fill.size().y;
         let x = center_x - gw / 2.0;
@@ -964,6 +1031,28 @@ mod tests {
 
     fn dl(i: u64, t: &str) -> DisplayLine {
         DisplayLine { index: i, text: t.into() }
+    }
+
+    #[test]
+    fn new_sentence_starts_with_a_capital() {
+        assert!(ends_sentence("proud.") && ends_sentence("ready?") && ends_sentence("now!\"") && ends_sentence("2026."));
+        assert!(!ends_sentence("e.g.") && !ends_sentence("well,") && !ends_sentence("wait…") && !ends_sentence("."));
+        assert_eq!(sentence_case("proud. today. you leave", false), "proud. Today. You leave");
+        assert_eq!(sentence_case("today we begin", true), "Today we begin");
+        assert_eq!(sentence_case("e.g. this one", false), "e.g. this one");
+        assert_eq!(capitalise("éclair"), "Éclair");
+        assert_eq!(capitalise("iPhone"), "iPhone");
+    }
+
+    #[test]
+    fn capital_after_late_full_stop_in_captions() {
+        let mut c = CaptionModel::default();
+        c.apply(&CaptionEvent::Final { utt: 1, text: "you should be proud".into() }, &m, 5000.0);
+        // the full stop arrives at the head of the next utterance, then lower-case words
+        c.apply(&CaptionEvent::Partial { utt: 2, text: ". today you".into() }, &m, 5000.0);
+        assert_eq!(texts(&c).join(" "), "you should be proud. Today you");
+        c.apply(&CaptionEvent::Final { utt: 2, text: ". today you leave. with knowledge".into() }, &m, 5000.0);
+        assert_eq!(texts(&c).join(" "), "you should be proud. Today you leave. With knowledge");
     }
 
     #[test]
