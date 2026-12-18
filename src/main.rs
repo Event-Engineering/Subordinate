@@ -7,6 +7,7 @@ mod captions;
 mod config;
 mod engine;
 mod models;
+mod numbers;
 mod update;
 mod pipeline;
 mod osc;

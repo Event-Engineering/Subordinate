@@ -121,22 +121,47 @@ impl CaptionModel {
                 while agree < hyp.len().saturating_sub(1) && agree < self.prev_hyp.len() && hyp[agree] == self.prev_hyp[agree] {
                     agree += 1;
                 }
-                while self.locked_in_utt < agree {
-                    let w = hyp[self.locked_in_utt].clone();
-                    self.push_locked(w, measure);
-                    self.locked_in_utt += 1;
+                // spoken numbers become figures, and a number locks only once it is complete:
+                // the word after it (past any "and"/"point") is agreed, so "twenty" can't lock as 20
+                // before "thousand" arrives
+                let groups = crate::numbers::group(&hyp);
+                let mut rest = None;
+                for (gi, g) in groups.iter().enumerate() {
+                    if g.end <= self.locked_in_utt {
+                        continue;
+                    }
+                    if g.start < self.locked_in_utt {
+                        // a number grew back over words already shown: show the rest as said
+                        rest = Some(hyp[self.locked_in_utt..].to_vec());
+                        break;
+                    }
+                    let complete = !g.number || {
+                        let mut j = gi + 1;
+                        if groups.get(j).is_some_and(|n| !n.number && crate::numbers::is_joiner(&n.text)) {
+                            j += 1;
+                        }
+                        groups.get(j).is_some_and(|n| n.start < agree)
+                    };
+                    if g.end > agree || !complete {
+                        break;
+                    }
+                    self.push_locked(g.text.clone(), measure);
+                    self.locked_in_utt = g.end;
                 }
-                self.tentative = hyp.get(self.locked_in_utt..).map(|s| s.to_vec()).unwrap_or_default();
+                self.tentative = rest.unwrap_or_else(|| groups.iter().filter(|g| g.start >= self.locked_in_utt).map(|g| g.text.clone()).collect());
                 self.prev_hyp = hyp;
                 self.last_change = Some(Instant::now());
             }
             CaptionEvent::Final { utt, text } => {
                 self.switch_utt(*utt, measure);
-                let words = self.words_for(*utt, text);
+                let raw = self.words_for(*utt, text);
                 self.skip = None;
-                let locked = &self.prev_hyp[..self.locked_in_utt.min(self.prev_hyp.len())];
+                let words: Vec<String> = crate::numbers::group(&raw).into_iter().map(|g| g.text).collect();
+                // compare with the latest hypothesis up to what was locked, formatted the same way
+                let upto = self.locked_in_utt.min(self.prev_hyp.len());
+                let locked: Vec<String> = crate::numbers::group(&self.prev_hyp[..upto]).into_iter().map(|g| g.text).collect();
                 if words.len() >= locked.len() && words[..locked.len()] == *locked {
-                    for w in words.into_iter().skip(self.locked_in_utt) {
+                    for w in words.into_iter().skip(locked.len()) {
                         self.push_locked(w, measure);
                     }
                 } else {
@@ -285,15 +310,11 @@ impl CaptionModel {
 pub struct Rollup {
     bottom: Option<u64>,
     offset_lines: f32,
-    last: Option<Instant>,
 }
 
 impl Rollup {
-    /// Returns the current offset in lines (positive = drawn lower, sliding up).
-    pub fn update(&mut self, bottom: Option<u64>, rollup_ms: u32) -> f32 {
-        let now = Instant::now();
-        let dt = self.last.map(|t| now.duration_since(t).as_secs_f32()).unwrap_or(0.0);
-        self.last = Some(now);
+    /// Advance by `dt` seconds; returns the current offset in lines (positive = drawn lower, sliding up).
+    pub fn step(&mut self, bottom: Option<u64>, rollup_ms: u32, dt: f32) -> f32 {
         match (self.bottom, bottom) {
             (Some(a), Some(b)) if b > a => self.offset_lines += (b - a).min(3) as f32,
             (Some(a), Some(b)) if b < a && a - b <= 1 => self.offset_lines -= (a - b) as f32,
@@ -349,6 +370,9 @@ pub struct Motion {
     dt: f32,
     last: Option<Instant>,
     gliding: bool,
+    /// Whether anything was moving after the last frame. If not, the app was redrawing slowly
+    /// and the time since then mustn't count, or an animation starting now would be skipped.
+    moving: bool,
 }
 
 /// Length in bytes of the longest common prefix, on a char boundary.
@@ -361,7 +385,8 @@ impl Motion {
     /// pattern, which is drawn still.
     pub fn update(&mut self, lines: &[DisplayLine], rollup_ms: u32, animate: bool) {
         let now = Instant::now();
-        self.dt = self.last.map(|t| now.duration_since(t).as_secs_f32()).unwrap_or(0.0).min(0.25);
+        let since = self.last.map(|t| now.duration_since(t).as_secs_f32()).unwrap_or(0.0);
+        self.dt = if self.moving { since.min(0.1) } else { 0.0 };
         self.last = Some(now);
         if !animate {
             *self = Motion { last: self.last, ..Default::default() };
@@ -398,8 +423,9 @@ impl Motion {
                 a.segs.retain(|s| s.1 < WORD_FADE_SECS);
             }
         }
-        self.offset = self.rollup.update(lines.last().map(|l| l.index), rollup_ms);
+        self.offset = self.rollup.step(lines.last().map(|l| l.index), rollup_ms, dt);
         self.prev = lines.to_vec();
+        self.moving = self.animating();
     }
 
     pub fn animating(&self) -> bool {
@@ -646,6 +672,9 @@ fn draw_lines(painter: &Painter, rect: Rect, lines: &[DisplayLine], motion: &mut
     let visible = lines.len().min(style.max_lines + extra);
     let shown = &lines[lines.len() - visible..];
     let center_x = (left + right) / 2.0;
+    // where a line's text starts: centred on its visible width, but never past the margins
+    // while a word is still fading in at the end
+    let text_left = |visible: f32, full: f32| (center_x - visible / 2.0).min(right - full).max(left);
     // ring offsets for a solid outline
     let mut offsets: Vec<Vec2> = Vec::new();
     if ol > 0.0 {
@@ -738,7 +767,7 @@ fn draw_lines(painter: &Painter, rect: Rect, lines: &[DisplayLine], motion: &mut
                 }
                 let (t, b) = band(line_y(i));
                 // each new word brings its own piece of box, fading in with it
-                let left = center_x - g.2 / 2.0;
+                let left = text_left(g.2, g.1.size().x);
                 for &(right, a) in &g.3 {
                     let r = Rect::from_min_max(Pos2::new(left, t), Pos2::new(left + right, b)).expand2(pad + Vec2::splat(ol));
                     p.rect_filled(snap_rect(r, ppp), radius, fade(mix(style.key, fill, a)));
@@ -749,7 +778,7 @@ fn draw_lines(painter: &Painter, rect: Rect, lines: &[DisplayLine], motion: &mut
     for (i, (outline, fill, gw, _)) in galleys.into_iter().enumerate() {
         let y = line_y(i);
         let gh = fill.size().y;
-        let x = center_x - gw / 2.0;
+        let x = text_left(gw, fill.size().x);
         let pos = Pos2::new(snap(x), snap(y + (lh - gh) / 2.0));
         for o in &offsets {
             p.galley(pos + *o, outline.clone(), Color32::BLACK);
@@ -1033,6 +1062,45 @@ mod tests {
         DisplayLine { index: i, text: t.into() }
     }
 
+    /// Redraw continuously for `ms`, about 60 frames a second, as the app does while animating.
+    fn frames(m: &mut Motion, lines: &[DisplayLine], ms: u64) {
+        let end = Instant::now() + std::time::Duration::from_millis(ms);
+        while Instant::now() < end {
+            std::thread::sleep(std::time::Duration::from_millis(16));
+            m.update(lines, 200, true);
+        }
+    }
+
+    #[test]
+    fn numbers_lock_only_when_complete() {
+        let mut c = CaptionModel::default();
+        let p = |t: &str| Partial { utt: 0, text: t.into() };
+        let steps = [
+            "we had twenty",
+            "we had twenty",
+            "we had twenty thousand",
+            "we had twenty thousand",
+            "we had twenty thousand people",
+            "we had twenty thousand people",
+            "we had twenty thousand people here in two thousand and",
+            "we had twenty thousand people here in two thousand and",
+            "we had twenty thousand people here in two thousand and twenty six",
+            "we had twenty thousand people here in two thousand and twenty six",
+        ];
+        let mut seen = Vec::new();
+        for t in steps {
+            c.apply(&p(t), &m, 5000.0);
+            seen.push(texts(&c).join(" "));
+        }
+        for s in &seen {
+            assert!(!s.contains("20 1,000") && !s.contains("2,000 and 26") && !s.contains("2,000 and twenty"), "broken number on screen: {s}");
+        }
+        assert_eq!(seen[2], "we had 20,000");
+        assert_eq!(seen.last().unwrap(), "we had 20,000 people here in 2026");
+        c.apply(&Final { utt: 0, text: "We had 20,000 people here in 2026.".into() }, &m, 5000.0);
+        assert!(texts(&c).join(" ").ends_with("in 2026."), "{:?}", texts(&c));
+    }
+
     #[test]
     fn new_sentence_starts_with_a_capital() {
         assert!(ends_sentence("proud.") && ends_sentence("ready?") && ends_sentence("now!\"") && ends_sentence("2026."));
@@ -1063,10 +1131,7 @@ mod tests {
         // only the new word is fading, from where the old text ended
         assert_eq!(m.lines[&0].segs.iter().map(|s| s.0).collect::<Vec<_>>(), vec![0, 14]);
         assert!(m.animating());
-        for _ in 0..3 {
-            std::thread::sleep(std::time::Duration::from_millis(70));
-            m.update(&[dl(0, "Good afternoon everyone")], 200, true);
-        }
+        frames(&mut m, &[dl(0, "Good afternoon everyone")], 250);
         assert!(m.lines[&0].segs.is_empty());
     }
 
@@ -1074,8 +1139,7 @@ mod tests {
     fn revised_word_fades_from_where_it_changed() {
         let mut m = Motion::default();
         m.update(&[dl(0, "the gradu")], 200, true);
-        std::thread::sleep(std::time::Duration::from_millis(200));
-        m.update(&[dl(0, "the gradu")], 200, true);
+        frames(&mut m, &[dl(0, "the gradu")], 250);
         m.update(&[dl(0, "the graduates")], 200, true);
         assert_eq!(m.lines[&0].segs.iter().map(|s| s.0).collect::<Vec<_>>(), vec![9]);
         assert_eq!(common_prefix("café au", "café noir"), "café ".len());
@@ -1089,12 +1153,27 @@ mod tests {
         assert!(m.ghost.is_some() && m.animating());
         m.update(&[dl(2, "Next")], 200, true);
         assert!(m.ghost.is_none());
-        m.update(&[], 200, true);
-        std::thread::sleep(std::time::Duration::from_millis(150));
-        m.update(&[], 200, true);
-        std::thread::sleep(std::time::Duration::from_millis(150));
-        m.update(&[], 200, true);
+        frames(&mut m, &[], 400);
         assert!(m.ghost.is_none() && !m.animating());
+    }
+
+    #[test]
+    fn animations_start_after_an_idle_pause() {
+        let pause = || std::thread::sleep(std::time::Duration::from_millis(300));
+        // the app redraws slowly while nothing moves; a clear then must still fade, not cut
+        let mut m = Motion::default();
+        frames(&mut m, &[dl(0, "Thank you.")], 250);
+        assert!(!m.animating());
+        pause();
+        m.update(&[], 200, true);
+        assert!(m.ghost.as_ref().is_some_and(|g| g.1 > 0.99), "fade-out skipped");
+        // and a roll-up after a pause slides rather than jumping
+        let mut m = Motion::default();
+        frames(&mut m, &[dl(0, "one"), dl(1, "two")], 600);
+        assert!(!m.animating());
+        pause();
+        m.update(&[dl(1, "two"), dl(2, "three")], 200, true);
+        assert!(m.offset > 0.9, "roll-up skipped: {}", m.offset);
     }
 
     #[test]
@@ -1114,7 +1193,7 @@ mod tests {
         assert!(l.len() > 2);
         assert!(l.windows(2).all(|w| w[1].index == w[0].index + 1));
         let mut r = Rollup::default();
-        r.update(Some(l[l.len() - 2].index), 200);
-        assert!(r.update(Some(l.last().unwrap().index), 200) > 0.5);
+        r.step(Some(l[l.len() - 2].index), 200, 0.0);
+        assert!(r.step(Some(l.last().unwrap().index), 200, 0.016) > 0.5);
     }
 }

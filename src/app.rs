@@ -119,7 +119,7 @@ pub fn pump(sh: &mut OnAir, ctx: &egui::Context) {
                     }
                 }
                 let after = sh.transcript.back().and_then(|t| t.split_whitespace().last()).is_some_and(crate::captions::ends_sentence);
-                let text = crate::captions::sentence_case(text, after);
+                let text = crate::captions::sentence_case(&crate::numbers::format_text(text), after);
                 if !text.is_empty() {
                     if sh.transcript.len() >= TRANSCRIPT_KEEP {
                         sh.transcript.pop_front();
@@ -1425,7 +1425,7 @@ impl ControlApp {
             let lead = sh.partial.split_whitespace().next().is_some_and(|w| captions::is_punct_only(w) && captions::ends_sentence(w));
             let after = lead || sh.transcript.back().and_then(|t| t.split_whitespace().last()).is_some_and(captions::ends_sentence);
             let p = sh.partial.trim_start_matches(|c: char| c.is_ascii_punctuation() || c.is_whitespace());
-            let p = captions::sentence_case(p, after);
+            let p = captions::sentence_case(&crate::numbers::format_text(p), after);
             (sh.transcript.iter().cloned().collect::<Vec<_>>(), p, sh.running, sh.show)
         };
         ui.horizontal(|ui| {
