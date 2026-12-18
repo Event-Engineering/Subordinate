@@ -42,6 +42,7 @@ pub fn is_punct_only(w: &str) -> bool {
     !w.is_empty() && w.chars().all(|c| matches!(c, '.' | ',' | '?' | '!' | ';' | ':' | '…'))
 }
 
+#[derive(Clone)]
 pub struct DisplayLine {
     pub index: u64,
     pub text: String,
@@ -268,6 +269,101 @@ impl Rollup {
     }
 }
 
+/// How long a new word takes to fade in.
+pub const WORD_FADE_SECS: f32 = 0.15;
+/// How long captions take to fade out when they clear (after silence, Clear or Stop).
+pub const CLEAR_FADE_SECS: f32 = 0.25;
+/// Time constant for a centred line gliding to its new width as words arrive.
+const GLIDE_TAU_SECS: f32 = 0.06;
+
+/// Ease in and out.
+pub fn smooth(x: f32) -> f32 {
+    let x = x.clamp(0.0, 1.0);
+    x * x * (3.0 - 2.0 * x)
+}
+
+/// Per-line animation: text that arrived recently, fading in, and the width the line is drawn at.
+#[derive(Default)]
+struct LineAnim {
+    text: String,
+    /// (byte offset where newer text starts, seconds since it arrived); oldest first.
+    segs: Vec<(usize, f32)>,
+    /// Drawn width in screen points, gliding towards the laid-out width.
+    width: Option<f32>,
+}
+
+/// Everything that moves on one output surface: roll-up, words fading in, lines gliding to
+/// their new centre, and the last captions fading out after a clear.
+#[derive(Default)]
+pub struct Motion {
+    rollup: Rollup,
+    offset: f32,
+    lines: std::collections::HashMap<u64, LineAnim>,
+    prev: Vec<DisplayLine>,
+    /// The captions that were just cleared, and how visible they still are.
+    ghost: Option<(Vec<DisplayLine>, f32)>,
+    dt: f32,
+    last: Option<Instant>,
+    gliding: bool,
+}
+
+/// Length in bytes of the longest common prefix, on a char boundary.
+fn common_prefix(a: &str, b: &str) -> usize {
+    a.char_indices().zip(b.chars()).take_while(|((_, x), y)| x == y).last().map(|((i, c), _)| i + c.len_utf8()).unwrap_or(0)
+}
+
+impl Motion {
+    /// Advance one frame for the lines about to be drawn. `animate` is false for the test
+    /// pattern, which is drawn still.
+    pub fn update(&mut self, lines: &[DisplayLine], rollup_ms: u32, animate: bool) {
+        let now = Instant::now();
+        self.dt = self.last.map(|t| now.duration_since(t).as_secs_f32()).unwrap_or(0.0).min(0.25);
+        self.last = Some(now);
+        if !animate {
+            *self = Motion { last: self.last, ..Default::default() };
+            return;
+        }
+        // cleared: keep the old lines to fade out; new speech replaces them at once
+        if lines.is_empty() && !self.prev.is_empty() {
+            self.ghost = Some((std::mem::take(&mut self.prev), 1.0));
+        }
+        if !lines.is_empty() {
+            self.ghost = None;
+        }
+        if let Some((_, a)) = &mut self.ghost {
+            *a -= self.dt / CLEAR_FADE_SECS;
+            if *a <= 0.0 {
+                self.ghost = None;
+            }
+        }
+        let dt = self.dt;
+        self.lines.retain(|i, _| lines.iter().any(|l| l.index == *i));
+        for l in lines {
+            let a = self.lines.entry(l.index).or_default();
+            if a.text != l.text {
+                let keep = common_prefix(&a.text, &l.text);
+                a.segs.retain(|s| s.0 < keep);
+                if keep < l.text.len() {
+                    a.segs.push((keep, 0.0));
+                }
+                a.text = l.text.clone();
+            } else {
+                for s in &mut a.segs {
+                    s.1 += dt;
+                }
+                a.segs.retain(|s| s.1 < WORD_FADE_SECS);
+            }
+        }
+        self.offset = self.rollup.update(lines.last().map(|l| l.index), rollup_ms);
+        self.prev = lines.to_vec();
+    }
+
+    pub fn animating(&self) -> bool {
+        self.rollup.animating() || self.ghost.is_some() || self.gliding || self.lines.values().any(|a| !a.segs.is_empty())
+    }
+}
+
+#[derive(Clone)]
 pub struct Style {
     pub font_px: f32,
     pub outline_px: f32,
@@ -466,9 +562,21 @@ fn snap_rect(r: Rect, ppp: f32) -> Rect {
 }
 
 /// Draw captions into `rect` (screen units). `scale` = output pixels per screen unit.
-pub fn draw(painter: &Painter, rect: Rect, lines: &[DisplayLine], offset_lines: f32, style: &Style, scale: f32, ppp: f32) {
+pub fn draw(painter: &Painter, rect: Rect, lines: &[DisplayLine], motion: &mut Motion, style: &Style, scale: f32, ppp: f32) {
     // overdraw past the edges so edge feathering never blends with anything but the key colour
     painter.rect_filled(rect.expand(4.0), 0.0, style.key);
+    motion.gliding = false;
+    if let Some((ghost, a)) = motion.ghost.take() {
+        let faded = Style { alpha: style.alpha * smooth(a), ..style.clone() };
+        let mut still = Motion::default();
+        draw_lines(painter, rect, &ghost, &mut still, &faded, scale, ppp);
+        motion.ghost = Some((ghost, a));
+    }
+    draw_lines(painter, rect, lines, motion, style, scale, ppp);
+}
+
+fn draw_lines(painter: &Painter, rect: Rect, lines: &[DisplayLine], motion: &mut Motion, style: &Style, scale: f32, ppp: f32) {
+    let offset_lines = motion.offset;
     if lines.is_empty() || style.alpha <= 0.002 {
         return;
     }
@@ -508,17 +616,52 @@ pub fn draw(painter: &Painter, rect: Rect, lines: &[DisplayLine], offset_lines: 
         }
     }
     let snap = |v: f32| (v * ppp).round() / ppp;
-    let galleys: Vec<_> = shown.iter().map(|l| p.layout_no_wrap(l.text.clone(), font.clone(), Color32::WHITE)).collect();
+    // each line laid out twice (outline and fill colours), with recently arrived text faded
+    let layout = |l: &DisplayLine, base: Color32| {
+        let mut job = egui::text::LayoutJob::default();
+        let segs = motion.lines.get(&l.index).map(|a| a.segs.as_slice()).unwrap_or(&[]);
+        let mut cuts: Vec<(usize, f32)> = vec![(0, 1.0)];
+        cuts.extend(segs.iter().filter(|s| s.0 < l.text.len()).map(|s| (s.0, smooth(s.1 / WORD_FADE_SECS))));
+        for (k, &(start, a)) in cuts.iter().enumerate() {
+            let end = cuts.get(k + 1).map(|c| c.0).unwrap_or(l.text.len());
+            if end > start {
+                let format = egui::text::TextFormat { font_id: font.clone(), color: fade(mix(style.key, base, a)), ..Default::default() };
+                job.append(&l.text[start..end], 0.0, format);
+            }
+        }
+        p.layout_job(job)
+    };
+    let galleys: Vec<_> = shown.iter().map(|l| (layout(l, Color32::BLACK), layout(l, Color32::WHITE))).collect();
+    // centred lines glide to their new width instead of jumping as each word lands
+    let k = 1.0 - (-motion.dt / GLIDE_TAU_SECS).exp();
+    let widths: Vec<f32> = shown
+        .iter()
+        .zip(&galleys)
+        .map(|(l, (_, g))| {
+            let target = g.size().x;
+            let Some(a) = motion.lines.get_mut(&l.index) else { return target };
+            let w = match a.width {
+                Some(w) if (target - w).abs() > 0.5 / ppp => {
+                    motion.gliding = true;
+                    w + (target - w) * k
+                }
+                _ => target,
+            };
+            a.width = Some(w);
+            w
+        })
+        .collect();
+    let galleys: Vec<_> = galleys.into_iter().zip(&widths).map(|((o, f), w)| (o, f, *w)).collect();
     let radius = style.box_radius / scale;
     let line_y = |i: usize| bottom - ((shown.len() - 1 - i) as f32 + 1.0) * lh + offset_lines * lh;
     if let Some(fill) = style.box_fill {
         // text band of one line: glyph height, centred in the line pitch
-        let gh = galleys.first().map(|g| g.size().y).unwrap_or(lh).min(lh);
+        let gh = galleys.first().map(|g| g.1.size().y).unwrap_or(lh).min(lh);
         let band = |y: f32| (y + (lh - gh) / 2.0, y + (lh + gh) / 2.0);
         if style.box_block {
             // fixed block for the settled lines; the outgoing line slides under the clip
             let n = shown.len() - extra;
-            let gw = galleys[extra..].iter().map(|g| g.size().x).fold(0.0, f32::max);
+            let gw = galleys[extra..].iter().map(|g| g.2).fold(0.0, f32::max);
             if n > 0 && gw > 0.0 {
                 let top = band(bottom - n as f32 * lh).0;
                 let bot = band(bottom - lh).1;
@@ -527,25 +670,24 @@ pub fn draw(painter: &Painter, rect: Rect, lines: &[DisplayLine], offset_lines: 
             }
         } else {
             for (i, g) in galleys.iter().enumerate() {
-                if g.size().x <= 0.0 {
+                if g.2 <= 0.0 {
                     continue;
                 }
                 let (t, b) = band(line_y(i));
-                let r = Rect::from_min_max(Pos2::new(center_x - g.size().x / 2.0, t), Pos2::new(center_x + g.size().x / 2.0, b)).expand2(pad + Vec2::splat(ol));
+                let r = Rect::from_min_max(Pos2::new(center_x - g.2 / 2.0, t), Pos2::new(center_x + g.2 / 2.0, b)).expand2(pad + Vec2::splat(ol));
                 p.rect_filled(snap_rect(r, ppp), radius, fade(fill));
             }
         }
     }
-    for (i, galley) in galleys.into_iter().enumerate() {
+    for (i, (outline, fill, gw)) in galleys.into_iter().enumerate() {
         let y = line_y(i);
-        let gw = galley.size().x;
-        let gh = galley.size().y;
+        let gh = fill.size().y;
         let x = center_x - gw / 2.0;
         let pos = Pos2::new(snap(x), snap(y + (lh - gh) / 2.0));
         for o in &offsets {
-            p.galley_with_override_text_color(pos + *o, galley.clone(), fade(Color32::BLACK));
+            p.galley(pos + *o, outline.clone(), Color32::BLACK);
         }
-        p.galley_with_override_text_color(pos, galley, fade(Color32::WHITE));
+        p.galley(pos, fill, Color32::WHITE);
     }
 }
 
@@ -818,6 +960,60 @@ mod tests {
         cfg.captions.key_color = [0, 0, 0];
         cfg.captions.box_color = [10, 240, 30];
         assert_eq!(cfg.sanitized().captions.box_color, [10, 240, 30]);
+    }
+
+    fn dl(i: u64, t: &str) -> DisplayLine {
+        DisplayLine { index: i, text: t.into() }
+    }
+
+    #[test]
+    fn new_words_fade_in_and_settle() {
+        let mut m = Motion::default();
+        m.update(&[dl(0, "Good afternoon")], 200, true);
+        m.update(&[dl(0, "Good afternoon everyone")], 200, true);
+        // only the new word is fading, from where the old text ended
+        assert_eq!(m.lines[&0].segs.iter().map(|s| s.0).collect::<Vec<_>>(), vec![0, 14]);
+        assert!(m.animating());
+        for _ in 0..3 {
+            std::thread::sleep(std::time::Duration::from_millis(70));
+            m.update(&[dl(0, "Good afternoon everyone")], 200, true);
+        }
+        assert!(m.lines[&0].segs.is_empty());
+    }
+
+    #[test]
+    fn revised_word_fades_from_where_it_changed() {
+        let mut m = Motion::default();
+        m.update(&[dl(0, "the gradu")], 200, true);
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        m.update(&[dl(0, "the gradu")], 200, true);
+        m.update(&[dl(0, "the graduates")], 200, true);
+        assert_eq!(m.lines[&0].segs.iter().map(|s| s.0).collect::<Vec<_>>(), vec![9]);
+        assert_eq!(common_prefix("café au", "café noir"), "café ".len());
+    }
+
+    #[test]
+    fn clear_fades_out_then_new_speech_replaces_it() {
+        let mut m = Motion::default();
+        m.update(&[dl(0, "Thank you")], 200, true);
+        m.update(&[], 200, true);
+        assert!(m.ghost.is_some() && m.animating());
+        m.update(&[dl(2, "Next")], 200, true);
+        assert!(m.ghost.is_none());
+        m.update(&[], 200, true);
+        std::thread::sleep(std::time::Duration::from_millis(150));
+        m.update(&[], 200, true);
+        std::thread::sleep(std::time::Duration::from_millis(150));
+        m.update(&[], 200, true);
+        assert!(m.ghost.is_none() && !m.animating());
+    }
+
+    #[test]
+    fn test_pattern_is_drawn_still() {
+        let mut m = Motion::default();
+        m.update(&[dl(0, "Thank you")], 200, true);
+        m.update(&[dl(0, "pattern")], 200, false);
+        assert!(!m.animating());
     }
 
     #[test]

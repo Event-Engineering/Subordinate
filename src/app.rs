@@ -1,7 +1,7 @@
 //! Control window (laptop screen) and the keyed caption output window (HDMI).
 
 use crate::audio::{self, AudioChunk, AudioShared, InputSelection};
-use crate::captions::{self, CaptionModel, Rollup, Style};
+use crate::captions::{self, CaptionModel, Motion, Style};
 use crate::config::{BoxStyle, Config, EngineKind, ThemeChoice, BOX_COLORS, KEY_COLORS};
 use crate::theme::{self, icon};
 use crate::pipeline::{self, CaptionEvent, Cmd, Stats};
@@ -21,7 +21,7 @@ const TRANSCRIPT_KEEP: usize = 400;
 pub struct OnAir {
     pub cfg: crate::config::CaptionConfig,
     pub model: CaptionModel,
-    pub rollup: Rollup,
+    pub motion: Motion,
     pub events: Receiver<CaptionEvent>,
     pub frozen: bool,
     pub running: bool,
@@ -77,11 +77,7 @@ impl OnAir {
     }
 }
 
-/// Ease in and out, so fades look like a broadcast mix rather than a linear ramp.
-fn smooth(x: f32) -> f32 {
-    let x = x.clamp(0.0, 1.0);
-    x * x * (3.0 - 2.0 * x)
-}
+use captions::smooth;
 
 /// What the output shows right now: the test pattern or live captions (hiding is a fade, in the style).
 fn screen_lines(sh: &OnAir, measure: captions::Measure, width: f32) -> Vec<captions::DisplayLine> {
@@ -160,15 +156,14 @@ fn output_ui(ui: &mut egui::Ui, shared: &Arc<Mutex<OnAir>>) {
         let m = measure_fn(&ctx, &style, ppp);
         screen_lines(&sh, &m, width)
     };
-    let bottom = lines.last().map(|l| l.index);
-    let rollup_ms = sh.cfg.rollup_ms;
-    let off = if sh.test_pattern { 0.0 } else { sh.rollup.update(bottom, rollup_ms) };
-    captions::draw(ui.painter(), rect, &lines, off, &style, ppp, ppp);
+    let (rollup_ms, test) = (sh.cfg.rollup_ms, sh.test_pattern);
+    sh.motion.update(&lines, rollup_ms, !test);
+    captions::draw(ui.painter(), rect, &lines, &mut sh.motion, &style, ppp, ppp);
     if sh.test_pattern {
         captions::draw_test_pattern(ui.painter(), rect, &style, ppp, &sh.test_info(), sh.started.elapsed().as_secs_f64());
     }
     ctx.set_cursor_icon(egui::CursorIcon::None);
-    if sh.rollup.animating() || fading || sh.test_pattern {
+    if sh.motion.animating() || fading || sh.test_pattern {
         ctx.request_repaint();
     } else {
         ctx.request_repaint_after(Duration::from_millis(250));
@@ -191,7 +186,7 @@ pub struct ControlApp {
     output_placed_on: Option<usize>,
     dirty_since: Option<Instant>,
     started: Instant,
-    preview_rollup: Rollup,
+    preview_motion: Motion,
     fonts_key: (String, u16),
     font_weights: Option<(String, Option<captions::Weights>)>,
     osc: Arc<crate::osc::OscShared>,
@@ -253,7 +248,7 @@ impl ControlApp {
         let shared = Arc::new(Mutex::new(OnAir {
             cfg: cfg.captions.clone(),
             model: CaptionModel::default(),
-            rollup: Rollup::default(),
+            motion: Motion::default(),
             events: ev_rx,
             frozen: false,
             running,
@@ -289,7 +284,7 @@ impl ControlApp {
             output_placed_on: None,
             dirty_since: None,
             started: Instant::now(),
-            preview_rollup: Rollup::default(),
+            preview_motion: Motion::default(),
             tab: Tab::Input,
             companion_note: None,
             addrs: (None, Vec::new()),
@@ -1406,15 +1401,15 @@ impl ControlApp {
         let (row_rect, _) = ui.allocate_exact_size(Vec2::new(avail, h), egui::Sense::hover());
         let rect = egui::Rect::from_center_size(row_rect.center(), Vec2::new(w, w * aspect));
         let scale = out_px.x / rect.width();
-        let off = if test { 0.0 } else { self.preview_rollup.update(lines.last().map(|l| l.index), self.cfg.captions.rollup_ms) };
+        self.preview_motion.update(&lines, self.cfg.captions.rollup_ms, !test);
         let painter = ui.painter_at(rect);
-        captions::draw(&painter, rect, &lines, off, &style, scale, ui.ctx().pixels_per_point());
+        captions::draw(&painter, rect, &lines, &mut self.preview_motion, &style, scale, ui.ctx().pixels_per_point());
         if test {
             captions::draw_test_pattern(&painter, rect, &style, scale, &info, t);
         }
         // tally border (control window only, never on the output)
         ui.painter().rect_stroke(rect, 0.0, egui::Stroke::new(3.0, theme::tone_color(ui, &tone)), egui::StrokeKind::Outside);
-        if self.preview_rollup.animating() || test || (style.alpha > 0.0 && style.alpha < 1.0) {
+        if self.preview_motion.animating() || test || (style.alpha > 0.0 && style.alpha < 1.0) {
             ui.ctx().request_repaint();
         }
     }
