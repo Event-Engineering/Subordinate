@@ -2,7 +2,7 @@
 
 use crate::audio::{self, AudioChunk, AudioShared, InputSelection};
 use crate::captions::{self, CaptionModel, Motion, Style};
-use crate::config::{BoxStyle, Config, EngineKind, ThemeChoice, BOX_COLORS, KEY_COLORS};
+use crate::config::{Align, BoxStyle, Config, EngineKind, ThemeChoice, BOX_COLORS, KEY_COLORS};
 use crate::theme::{self, icon};
 use crate::pipeline::{self, CaptionEvent, Cmd, Stats};
 use crate::platform::{self, MonitorInfo};
@@ -1185,6 +1185,9 @@ impl ControlApp {
                             .add(egui::Slider::new(&mut c.vertical_pos, 0.5..=1.0).custom_formatter(pct))
                             .on_hover_text("Where the bottom of the captions sits, from the top of the frame. Captions grow upwards from here.")
                             .changed()
+                    });
+                    row(ui, "Align", |ui| {
+                        style_changed |= theme::segmented(ui, &mut c.align, &[(Align::Left, "Left"), (Align::Centre, "Centre")]);
                     });
                     let mut width = 1.0 - c.safe_left - c.safe_right;
                     row(ui, "Width", |ui| {

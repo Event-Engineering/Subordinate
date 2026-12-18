@@ -448,6 +448,8 @@ pub struct Style {
     /// Opaque box colour already mixed with the key colour, or None.
     pub box_fill: Option<Color32>,
     pub box_block: bool,
+    /// Lines start at the left of the caption area instead of being centred.
+    pub align_left: bool,
     pub box_pad: Vec2,
     pub box_radius: f32,
 }
@@ -472,6 +474,7 @@ impl Style {
             alpha: 1.0,
             box_fill: (c.box_enabled && c.box_opacity > 0.0).then(|| over_key(c.box_color, c.box_opacity, c.key_color)),
             box_block: c.box_style == crate::config::BoxStyle::Block,
+            align_left: c.align == crate::config::Align::Left,
             box_pad: Vec2::new(c.box_pad_x_px, c.box_pad_y_px),
             box_radius: c.box_radius_px,
         }
@@ -672,9 +675,16 @@ fn draw_lines(painter: &Painter, rect: Rect, lines: &[DisplayLine], motion: &mut
     let visible = lines.len().min(style.max_lines + extra);
     let shown = &lines[lines.len() - visible..];
     let center_x = (left + right) / 2.0;
-    // where a line's text starts: centred on its visible width, but never past the margins
-    // while a word is still fading in at the end
-    let text_left = |visible: f32, full: f32| (center_x - visible / 2.0).min(right - full).max(left);
+    // where a line's text starts: at the left of the caption area (inside the outline and box
+    // padding), or centred on its visible width but never past the margins while a word is
+    // still fading in at the end
+    let text_left = |visible: f32, full: f32| {
+        if style.align_left {
+            left + ol + pad.x
+        } else {
+            (center_x - visible / 2.0).min(right - full).max(left)
+        }
+    };
     // ring offsets for a solid outline
     let mut offsets: Vec<Vec2> = Vec::new();
     if ol > 0.0 {
@@ -754,10 +764,20 @@ fn draw_lines(painter: &Painter, rect: Rect, lines: &[DisplayLine], motion: &mut
             // fixed block for the settled lines; the outgoing line slides under the clip
             let n = shown.len() - extra;
             let gw = galleys[extra..].iter().map(|g| g.2).fold(0.0, f32::max);
+            // words still fading in bring their own piece of box past the block's edge
+            for (i, g) in galleys.iter().enumerate().skip(extra) {
+                let (t, b) = band(line_y(i));
+                let left = text_left(g.2, g.1.size().x);
+                for &(right, a) in g.3.iter().filter(|l| l.1 < 1.0) {
+                    let r = Rect::from_min_max(Pos2::new(left, t), Pos2::new(left + right, b)).expand2(pad + Vec2::splat(ol));
+                    p.rect_filled(snap_rect(r, ppp), radius, fade(mix(style.key, fill, a)));
+                }
+            }
             if n > 0 && gw > 0.0 {
                 let top = band(bottom - n as f32 * lh).0;
                 let bot = band(bottom - lh).1;
-                let r = Rect::from_min_max(Pos2::new(center_x - gw / 2.0, top), Pos2::new(center_x + gw / 2.0, bot)).expand2(pad + Vec2::splat(ol));
+                let x0 = if style.align_left { left + ol + pad.x } else { center_x - gw / 2.0 };
+                let r = Rect::from_min_max(Pos2::new(x0, top), Pos2::new(x0 + gw, bot)).expand2(pad + Vec2::splat(ol));
                 p.rect_filled(snap_rect(r, ppp), radius, fade(fill));
             }
         } else {

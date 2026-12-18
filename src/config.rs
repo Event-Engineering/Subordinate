@@ -119,6 +119,8 @@ pub struct CaptionConfig {
     pub hide_when_display_missing: bool,
     /// Output background (key) colour, sRGB.
     pub key_color: [u8; 3],
+    /// Line alignment within the caption area. Left keeps each line's start still as words arrive.
+    pub align: Align,
     /// Background box behind the text.
     pub box_enabled: bool,
     pub box_style: BoxStyle,
@@ -129,6 +131,13 @@ pub struct CaptionConfig {
     pub box_pad_x_px: f32,
     pub box_pad_y_px: f32,
     pub box_radius_px: f32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Align {
+    Left,
+    Centre,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -185,6 +194,7 @@ impl Default for CaptionConfig {
             key_color: [0, 255, 0],
             box_enabled: false,
             box_style: BoxStyle::Line,
+            align: Align::Centre,
             box_color: [0, 0, 0],
             box_opacity: 0.6,
             box_pad_x_px: 18.0,
